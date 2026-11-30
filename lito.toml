@@ -1,0 +1,23 @@
+[package]
+name = "vecsvg"
+version = "0.1.0"
+authors = ["hypengw <hypengwip@gmail.com>"]
+license = "MIT OR Apache-2.0"
+
+[lib]
+module = "vecsvg"
+
+[profile.base]
+rtti = false
+
+[dependencies]
+rstd-std = { version = "0.1.5", pub = true }
+licolor = { version = "0.1.0" }
+vecsvg-xml = { path = "xml" }
+
+[dev-dependencies]
+rstd-test = { version = "0.1.5" }
+
+[[test]]
+name = "reader"
+sources = ["tests/reader.cpp"]
