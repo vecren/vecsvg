@@ -485,4 +485,84 @@ auto ellipse_path(Point center, double rx, double ry) -> Vec<PathCommand> {
     };
     return Commands::from(slice<PathCommand>::from_array(outline));
 }
+namespace {
+struct BoundsAxis {
+    double minimum{}, maximum{};
+    bool nonempty{};
+
+    void add(double value) {
+        if (!nonempty) {
+            minimum = maximum = value;
+            nonempty = true;
+        } else {
+            minimum = rstd::cmp::min(minimum, value);
+            maximum = rstd::cmp::max(maximum, value);
+        }
+    }
+
+    static auto interpolate(double left, double right, double t) -> double { return (1 - t) * left + t * right; }
+
+    void segment(double start, double end, double first, double second, PathVerb verb) {
+        add(start);
+        add(end);
+        if (verb != PathVerb::Quadratic && verb != PathVerb::Cubic)
+            return;
+        const auto magnitude =
+            rstd::cmp::max(rstd::cmp::max(f64(start).abs().to_primitive(), f64(end).abs().to_primitive()),
+                           rstd::cmp::max(f64(first).abs().to_primitive(), f64(second).abs().to_primitive()));
+        if (magnitude == 0)
+            return;
+        const auto middle = (first / magnitude - start / magnitude);
+        if (verb == PathVerb::Quadratic) {
+            const auto slope = end / magnitude - first / magnitude - middle;
+            if (slope != 0) {
+                const auto t = -middle / slope;
+                if (t > 0 && t < 1)
+                    add(interpolate(interpolate(start, first, t), interpolate(first, end, t), t));
+            }
+            return;
+        }
+        const auto delta = second / magnitude - first / magnitude, last = end / magnitude - second / magnitude;
+        const auto a = middle - 2 * delta + last, b = 2 * (delta - middle);
+        const auto extremum = [&](double t) {
+            if (t > 0 && t < 1) {
+                const auto x = interpolate(start, first, t), y = interpolate(first, second, t);
+                add(interpolate(interpolate(x, y, t), interpolate(y, interpolate(second, end, t), t), t));
+            }
+        };
+        if (a == 0) {
+            if (b != 0)
+                extremum(-middle / b);
+            return;
+        }
+        const auto discriminant = b * b - 4 * a * middle;
+        if (discriminant < 0)
+            return;
+        const auto root = f64(discriminant).sqrt().to_primitive();
+        const auto stable_root = -.5 * (b + (b < 0 ? -root : root));
+        extremum(stable_root / a);
+        if (stable_root != 0)
+            extremum(middle / stable_root);
+    }
+};
+} // namespace
+
+auto path_bounds(slice<PathCommand> path) -> Result<Rect, ErrorCode> {
+    BoundsAxis x, y;
+    Point pen{}, origin{};
+    for (const auto &command : path) {
+        if (command.verb == PathVerb::Move) {
+            pen = origin = command.end;
+            continue;
+        }
+        const auto end = command.verb == PathVerb::Close ? origin : command.end;
+        x.segment(pen.x, end.x, command.control1.x, command.control2.x, command.verb);
+        y.segment(pen.y, end.y, command.control1.y, command.control2.y, command.verb);
+        pen = end;
+    }
+    const auto width = x.maximum - x.minimum, height = y.maximum - y.minimum;
+    if (!f64(width).is_finite() || !f64(height).is_finite())
+        return Err(ErrorCode::InvalidValue);
+    return Ok(Rect{x.minimum, y.minimum, width, height});
+}
 } // namespace vecsvg::detail

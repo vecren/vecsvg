@@ -150,8 +150,110 @@ TEST(SvgReader, NamespaceAndNonRenderedNodes) {
 TEST(SvgReader, RejectsUnsupportedAndMalformedInput) {
     expect_error("<svg>\n<g></svg>"_str, ErrorCode::Xml);
     expect_error("<!DOCTYPE svg [<!ENTITY x 'small'>]><svg/>"_str, ErrorCode::Unsupported, "DOCTYPE"_str);
-    expect_error("<svg><path fill='url(#paint)' d='M0 0H2V2Z'/></svg>"_str, ErrorCode::Unsupported, "fill"_str);
+    expect_error("<svg><path fill='url(#paint)' d='M0 0H2V2Z'/></svg>"_str, ErrorCode::InvalidValue,
+                 "gradient reference target"_str);
     expect_error("<svg>\n<g opacity='.5'/></svg>"_str, ErrorCode::Unsupported, "opacity"_str);
+}
+
+TEST(SvgReader, LinearGradientsResolveForwardReferencesAndTightBounds) {
+    auto result = svg(R"svg(<svg viewBox="10 20 120 80">
+        <g transform="translate(7 9)">
+            <path d="M4 0 Q24 100 44 0 Z" fill="url('#forward')" fill-opacity=".5"/>
+        </g>
+        <defs color="red">
+            <linearGradient id="forward" href="#base" color="blue" color-interpolation="linearRGB"
+                            gradientTransform="translate(.1 .2)" x2="75%"/>
+            <linearGradient id="base" color-interpolation="sRGB" x1="25%" y2="100%" spreadMethod="repeat">
+                <stop offset="-2" stop-color="currentColor"/>
+                <stop offset="25%" style="stop-color: #0f0; stop-opacity: 50%"/>
+                <stop offset=".2" stop-color="#fff"/>
+                <stop offset="2" stop-color="currentColor" color="#ffff00"/>
+            </linearGradient>
+        </defs>
+    </svg>)svg"_str);
+    ASSERT_TRUE(result.is_ok());
+    ASSERT_EQ(result->shapes().len(), usize(1));
+    ASSERT_EQ(result->gradients().len(), usize(2));
+    const auto &shape = result->shapes()[usize()];
+    EXPECT_EQ(shape.fill.kind, PaintKind::Gradient);
+    EXPECT_EQ(shape.fill.opacity, .5);
+    EXPECT_EQ(shape.bounds.x, 4.);
+    EXPECT_EQ(shape.bounds.width, 40.);
+    EXPECT_EQ(shape.bounds.height, 50.);
+    EXPECT_EQ(shape.transform.e, 7.);
+    EXPECT_EQ(shape.transform.f, 9.);
+
+    const auto &gradient = result->gradients()[shape.fill.gradient];
+    EXPECT_EQ(gradient.kind, GradientKind::Linear);
+    EXPECT_EQ(gradient.interpolation, GradientInterpolation::LinearRgb);
+    EXPECT_EQ(gradient.spread, GradientSpread::Repeat);
+    const auto coordinates = gradient.resolve(shape.bounds, result->viewport().user_size({500, 500}));
+    ASSERT_TRUE(coordinates.is_some());
+    EXPECT_EQ(coordinates->start.x, .25);
+    EXPECT_EQ(coordinates->end.x, .75);
+    EXPECT_EQ(coordinates->end.y, 1.);
+    EXPECT_EQ(coordinates->transform.a, 40.);
+    EXPECT_EQ(coordinates->transform.d, 50.);
+    EXPECT_EQ(coordinates->transform.e, 8.);
+    EXPECT_EQ(coordinates->transform.f, 10.);
+    const auto &stops = gradient.stops;
+    ASSERT_EQ(stops.len(), usize(4));
+    EXPECT_EQ(stops[usize(0)].offset, 0.);
+    EXPECT_EQ(stops[usize(0)].paint.color.b, 1.);
+    EXPECT_EQ(stops[usize(1)].offset, .25);
+    EXPECT_EQ(stops[usize(1)].paint.opacity, .5);
+    EXPECT_EQ(stops[usize(2)].offset, .25);
+    EXPECT_EQ(stops[usize(3)].offset, 1.);
+    EXPECT_EQ(stops[usize(3)].paint.color.r, 1.);
+    EXPECT_EQ(stops[usize(3)].paint.color.g, 1.);
+}
+
+TEST(SvgReader, RadialGradientsResolveUserSpaceAndCrossKindTemplates) {
+    auto result = svg(R"svg(<svg xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 40 40">
+        <g display="none"><linearGradient id="palette" x1=".8">
+            <stop offset="0%" stop-color="currentColor"/>
+            <stop offset="100%" stop-color="red"/>
+        </linearGradient></g>
+        <radialGradient id="halo" xlink:href="#palette" gradientUnits="userSpaceOnUse"
+                        cx="25%" fx="75%" r="50%" fr="4" spreadMethod="reflect"/>
+        <rect x="4" y="4" width="12" height="32" stroke="url(#halo)" fill="none"/>
+    </svg>)svg"_str);
+    ASSERT_TRUE(result.is_ok());
+    ASSERT_EQ(result->shapes().len(), usize(1));
+    const auto &shape = result->shapes()[usize()];
+    EXPECT_EQ(shape.stroke.paint.kind, PaintKind::Gradient);
+    const auto &gradient = result->gradients()[shape.stroke.paint.gradient];
+    EXPECT_EQ(gradient.kind, GradientKind::Radial);
+    EXPECT_EQ(gradient.spread, GradientSpread::Reflect);
+    EXPECT_EQ(gradient.units, GradientUnits::UserSpaceOnUse);
+    ASSERT_EQ(gradient.stops.len(), usize(2));
+    EXPECT_EQ(gradient.stops[usize()].paint.kind, PaintKind::CurrentColor);
+    const auto coordinate = gradient.resolve(shape.bounds, result->viewport().user_size({80, 100}));
+    ASSERT_TRUE(coordinate.is_some());
+    EXPECT_EQ(coordinate->start.x, 30.);
+    EXPECT_EQ(coordinate->end.x, 10.);
+    EXPECT_EQ(coordinate->start.y, 20.);
+    EXPECT_EQ(coordinate->end.y, 20.);
+    EXPECT_EQ(coordinate->start_radius, 4.);
+    EXPECT_NEAR(coordinate->end_radius, 20., 1e-12);
+}
+
+TEST(SvgReader, GradientDiagnosticsAndEmptyCoordinates) {
+    expect_error("<svg><linearGradient id='a' href='#b'/><linearGradient id='b' href='#a'/></svg>"_str,
+                 ErrorCode::InvalidValue, "gradient reference cycle"_str);
+    expect_error("<svg><linearGradient id='a'/><linearGradient id='a'/></svg>"_str, ErrorCode::InvalidValue,
+                 "gradient id"_str);
+    expect_error("<svg><radialGradient r='-5%'/></svg>"_str, ErrorCode::InvalidValue, "r"_str);
+    expect_error("<svg><linearGradient href='external.svg#x'/></svg>"_str, ErrorCode::Unsupported, "gradient href"_str);
+    auto result = svg(R"svg(<svg>
+        <linearGradient id="flat" gradientTransform="scale(0 1)"><stop/></linearGradient>
+        <radialGradient id="circle" fr=".5"><stop/><stop offset="1"/></radialGradient>
+        <line x2="4" stroke="url(#flat)"/>
+    </svg>)svg"_str);
+    ASSERT_TRUE(result.is_ok());
+    const auto &flat = result->gradients()[result->shapes()[usize()].stroke.paint.gradient];
+    EXPECT_TRUE(flat.resolve({0, 0, 80, 20}, {80, 20}).is_none());
+    EXPECT_TRUE(result->gradients()[usize(1)].resolve({0, 0, 80, 20}, {80, 20}).is_none());
 }
 
 int main() { return rstd::test::run_registered().to_primitive(); }

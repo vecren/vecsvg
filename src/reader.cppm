@@ -1,6 +1,7 @@
 export module vecsvg:reader;
 import :types;
 import :geometry;
+import :gradient;
 import rstd;
 
 using namespace rstd::prelude;

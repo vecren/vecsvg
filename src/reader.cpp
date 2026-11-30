@@ -9,6 +9,7 @@ module;
 module vecsvg;
 import :reader;
 import :geometry;
+import :gradient;
 import licolor;
 import rstd;
 
@@ -17,16 +18,35 @@ using namespace rstd::literals;
 
 namespace vecsvg {
 namespace {
+using namespace detail;
+
 constexpr auto namespace_separator = '\x1f';
 constexpr auto xml_namespace = "http://www.w3.org/XML/1998/namespace\x1f"_str;
 constexpr auto svg_namespace = "http://www.w3.org/2000/svg\x1f"_str;
+constexpr auto xlink_href = "http://www.w3.org/1999/xlink\x1f"
+                            "href"_str;
 constexpr usize max_input_bytes{2 * 1024 * 1024};
 constexpr usize max_depth{64};
 constexpr usize max_elements{8192};
 constexpr usize max_attributes{128};
 constexpr usize max_commands{65536};
 
-enum class Element { Svg, Group, Path, Rect, Circle, Ellipse, Line, Polyline, Polygon, Metadata };
+enum class Element {
+    Svg,
+    Group,
+    Path,
+    Rect,
+    Circle,
+    Ellipse,
+    Line,
+    Polyline,
+    Polygon,
+    Metadata,
+    Defs,
+    LinearGradient,
+    RadialGradient,
+    Stop
+};
 
 enum class Property {
     Fill,
@@ -43,6 +63,9 @@ enum class Property {
     Display,
     Visibility,
     Opacity,
+    ColorInterpolation,
+    StopColor,
+    StopOpacity,
     Count,
 };
 
@@ -51,7 +74,8 @@ constexpr ref<str> property_names[]{
     "stroke"_str,         "stroke-opacity"_str,  "stroke-width"_str,
     "stroke-linecap"_str, "stroke-linejoin"_str, "stroke-miterlimit"_str,
     "color"_str,          "transform"_str,       "display"_str,
-    "visibility"_str,     "opacity"_str,
+    "visibility"_str,     "opacity"_str,         "color-interpolation"_str,
+    "stop-color"_str,     "stop-opacity"_str,
 };
 static_assert(sizeof(property_names) / sizeof(property_names[0]) == unsigned(Property::Count));
 
@@ -66,6 +90,7 @@ struct Style {
     Stroke stroke;
     Option<Color> color;
     bool visible{true};
+    GradientInterpolation interpolation{GradientInterpolation::Srgb};
 };
 
 struct Scope {
@@ -73,6 +98,8 @@ struct Scope {
     Transform transform;
     bool skipped{};
     bool container{};
+    bool hidden{};
+    Option<usize> gradient;
 };
 
 struct Declarations {
@@ -107,9 +134,21 @@ auto element_kind(ref<str> name) -> Option<Element> {
         return Some(Element::Polyline);
     if (name == "polygon"_str)
         return Some(Element::Polygon);
+    if (name == "defs"_str)
+        return Some(Element::Defs);
+    if (name == "linearGradient"_str)
+        return Some(Element::LinearGradient);
+    if (name == "radialGradient"_str)
+        return Some(Element::RadialGradient);
+    if (name == "stop"_str)
+        return Some(Element::Stop);
     if (name == "title"_str || name == "desc"_str || name == "metadata"_str)
         return Some(Element::Metadata);
     return None();
+}
+
+auto is_gradient(Element element) -> bool {
+    return element == Element::LinearGradient || element == Element::RadialGradient;
 }
 
 auto ascii_equal(ref<str> left, ref<str> right) -> bool {
@@ -142,6 +181,9 @@ auto ignored_attribute(ref<str> name) -> bool {
 }
 
 auto geometry_attribute(Element element, ref<str> name) -> bool {
+    if (is_gradient(element) && (name == "gradientUnits"_str || name == "gradientTransform"_str ||
+                                 name == "spreadMethod"_str || name == "href"_str || name == xlink_href))
+        return true;
     switch (element) {
     case Element::Svg:
         return name == "width"_str || name == "height"_str || name == "viewBox"_str ||
@@ -160,6 +202,13 @@ auto geometry_attribute(Element element, ref<str> name) -> bool {
     case Element::Polyline:
     case Element::Polygon:
         return name == "points"_str;
+    case Element::LinearGradient:
+        return name == "x1"_str || name == "y1"_str || name == "x2"_str || name == "y2"_str;
+    case Element::RadialGradient:
+        return name == "fx"_str || name == "fy"_str || name == "cx"_str || name == "cy"_str || name == "fr"_str ||
+               name == "r"_str;
+    case Element::Stop:
+        return name == "offset"_str;
     default:
         return false;
     }
@@ -249,7 +298,7 @@ auto opacity(ref<str> value) -> Result<double, ErrorCode> {
     return Ok(licolor::css::compute_opacity(parsed.unwrap()).to_primitive());
 }
 
-auto paint(ref<str> value) -> Result<Paint, ErrorCode> {
+auto color_paint(ref<str> value) -> Result<Paint, ErrorCode> {
     if (ascii_equal(value, "none"_str))
         return Ok(Paint{PaintKind::None});
     if (ascii_equal(value, "currentColor"_str))
@@ -272,8 +321,41 @@ auto paint(ref<str> value) -> Result<Paint, ErrorCode> {
                      color.channels[2].to_primitive(), color.alpha.to_primitive()}});
 }
 
-auto apply_property(Style &style, Transform &transform, bool &display, Property property, ref<str> value)
-    -> Result<empty, ErrorCode> {
+auto fragment(ref<str> url) -> Result<ref<str>, ErrorCode> {
+    const auto id = url.strip_prefix("#"_str);
+    if (!id)
+        return Err(ErrorCode::Unsupported);
+    if (id->is_empty() || id->contains("#"_str) || id->contains(" "_str) || id->contains("\t"_str) ||
+        id->contains("\n"_str) || id->contains("\r"_str) || id->contains("\\"_str))
+        return Err(ErrorCode::InvalidValue);
+    return Ok(ref<str>(*id));
+}
+
+auto paint(ref<str> value, GradientTable &gradients, SourcePosition position) -> Result<Paint, ErrorCode> {
+    const auto open = value.get(usize(), usize(4));
+    if (!open || !ascii_equal(*open, "url("_str))
+        return color_paint(value);
+    auto url_end = value.strip_prefix(*open)->split_once(")"_str);
+    if (!url_end)
+        return Err(ErrorCode::InvalidValue);
+    auto [url, rest] = *url_end;
+    if (!rest.trim_ascii().is_empty())
+        return Err(ErrorCode::Unsupported);
+    url = url.trim_ascii();
+    for (const auto quote : {"\""_str, "'"_str})
+        if (auto quoted = url.strip_prefix(quote)) {
+            auto unquoted = quoted->strip_suffix(quote);
+            if (!unquoted)
+                return Err(ErrorCode::InvalidValue);
+            url = *unquoted;
+            break;
+        }
+    const auto id = rstd_try(fragment(url));
+    return Ok(Paint{.kind = PaintKind::Gradient, .gradient = rstd_try(gradients.reference(id, position))});
+}
+
+auto apply_property(Style &style, Transform &transform, bool &display, Property property, ref<str> value,
+                    GradientTable &gradients, SourcePosition position) -> Result<empty, ErrorCode> {
     const auto initial = ascii_equal(value, "initial"_str);
     const auto unset = ascii_equal(value, "unset"_str);
     const auto inherit = ascii_equal(value, "inherit"_str);
@@ -285,7 +367,8 @@ auto apply_property(Style &style, Transform &transform, bool &display, Property 
     case Property::Fill:
     case Property::Stroke: {
         auto &target = property == Property::Fill ? style.fill : style.stroke.paint;
-        auto color = initial ? (property == Property::Fill ? Paint{} : Paint{PaintKind::None}) : rstd_try(paint(value));
+        auto color = initial ? (property == Property::Fill ? Paint{} : Paint{PaintKind::None})
+                             : rstd_try(paint(value, gradients, position));
         color.opacity = target.opacity;
         target = color;
         break;
@@ -337,7 +420,7 @@ auto apply_property(Style &style, Transform &transform, bool &display, Property 
         if (initial) {
             style.color = None();
         } else if (!ascii_equal(value, "currentColor"_str)) {
-            auto color = rstd_try(paint(value));
+            auto color = rstd_try(color_paint(value));
             if (color.kind != PaintKind::Color)
                 return Err(ErrorCode::InvalidValue);
             style.color = Some(color.color);
@@ -369,10 +452,114 @@ auto apply_property(Style &style, Transform &transform, bool &display, Property 
         if (inherit || (!initial && !unset && rstd_try(opacity(value)) != 1))
             return Err(ErrorCode::Unsupported);
         break;
+    case Property::ColorInterpolation:
+        if (initial || ascii_equal(value, "auto"_str) || ascii_equal(value, "sRGB"_str))
+            style.interpolation = GradientInterpolation::Srgb;
+        else if (ascii_equal(value, "linearRGB"_str))
+            style.interpolation = GradientInterpolation::LinearRgb;
+        else
+            return Err(ErrorCode::InvalidValue);
+        break;
+    case Property::StopColor:
+    case Property::StopOpacity:
+        return Err(ErrorCode::Unsupported);
     case Property::Count:
         break;
     }
     return Ok(empty{});
+}
+
+auto gradient_length(ref<str> value) -> Result<GradientLength, ErrorCode> {
+    if (auto percent = value.strip_suffix("%"_str)) {
+        if (percent->trim_ascii() != *percent)
+            return Err(ErrorCode::InvalidValue);
+        return Ok(GradientLength{rstd_try(detail::parse_number(*percent)) / 100, true});
+    }
+    return Ok(GradientLength{rstd_try(absolute_length(value))});
+}
+
+auto gradient_definition(Element element, const Attributes &attributes, const Style &style,
+                         Option<Transform> presentation_transform, GradientTable &gradients, SourcePosition position)
+    -> Result<GradientDefinition, Problem> {
+    const bool linear = element == Element::LinearGradient;
+    GradientDefinition def{.kind = linear ? GradientKind::Linear : GradientKind::Radial,
+                           .interpolation = style.interpolation,
+                           .color = style.color};
+    if (auto units = attributes.find("gradientUnits"_str)) {
+        if (*units == "objectBoundingBox"_str)
+            def.units = Some(GradientUnits::ObjectBoundingBox);
+        else if (*units == "userSpaceOnUse"_str)
+            def.units = Some(GradientUnits::UserSpaceOnUse);
+        else
+            return Err(Problem{ErrorCode::InvalidValue, "gradientUnits"_str});
+    }
+    if (auto spread = attributes.find("spreadMethod"_str)) {
+        if (*spread == "pad"_str)
+            def.spread = Some(GradientSpread::Pad);
+        else if (*spread == "repeat"_str)
+            def.spread = Some(GradientSpread::Repeat);
+        else if (*spread == "reflect"_str)
+            def.spread = Some(GradientSpread::Reflect);
+        else
+            return Err(Problem{ErrorCode::InvalidValue, "spreadMethod"_str});
+    }
+    def.transform = presentation_transform;
+    if (!def.transform)
+        if (auto transform = attributes.find("gradientTransform"_str))
+            def.transform =
+                Some(rstd_try(detail::parse_transform(*transform), Err(Problem{_e, "gradientTransform"_str})));
+
+    constexpr ref<str> line[]{"x1"_str, "y1"_str, "x2"_str, "y2"_str};
+    constexpr ref<str> circles[]{"fx"_str, "fy"_str, "cx"_str, "cy"_str, "fr"_str, "r"_str};
+    for (unsigned i = 0; i < (linear ? 4 : 6); ++i) {
+        const auto name = linear ? line[i] : circles[i];
+        if (auto value = attributes.find(name)) {
+            auto parsed = rstd_try(gradient_length(*value), Err(Problem{_e, name}));
+            if (i >= 4 && parsed.value < 0)
+                return Err(Problem{ErrorCode::InvalidValue, name});
+            def.coordinates[i] = Some(GradientLength(parsed));
+        }
+    }
+    auto href = attributes.find("href"_str);
+    if (!href)
+        href = attributes.find(xlink_href);
+    if (href && !href->is_empty()) {
+        auto id = rstd_try(fragment(*href), Err(Problem{_e, "gradient href"_str}));
+        def.target = Some(rstd_try(gradients.reference(id, position), Err(Problem{_e, "gradient href"_str})));
+    }
+    return Ok(rstd::move(def));
+}
+
+auto stop_definition(const Attributes &attributes, Declarations &declarations) -> Result<StopDefinition, Problem> {
+    const auto defaulted = [](ref<str> text) {
+        return ascii_equal(text, "initial"_str) || ascii_equal(text, "inherit"_str) || ascii_equal(text, "unset"_str);
+    };
+    const auto text = attributes.find("offset"_str).unwrap_or("0"_str);
+    auto percent = text.strip_suffix("%"_str);
+    if (percent && *percent != percent->trim_ascii())
+        return Err(Problem{ErrorCode::InvalidValue, "offset"_str});
+    const auto offset = rstd_try(detail::parse_number(percent.unwrap_or(text)), Err(Problem{_e, "offset"_str}));
+    StopDefinition def{
+        .stop = {rstd::cmp::max(0., rstd::cmp::min(1., text.ends_with("%"_str) ? offset / 100 : offset)), Paint{}}};
+    if (auto value = declarations[Property::StopColor]; value && !defaulted(*value)) {
+        def.stop.paint = rstd_try(color_paint(*value), Err(Problem{_e, "stop-color"_str}));
+        if (def.stop.paint.kind == PaintKind::None)
+            return Err(Problem{ErrorCode::InvalidValue, "stop-color"_str});
+    }
+    if (auto value = declarations[Property::StopOpacity]; value && !defaulted(*value))
+        def.stop.paint.opacity = rstd_try(opacity(*value), Err(Problem{_e, "stop-opacity"_str}));
+    if (auto value = declarations[Property::Color]; value) {
+        if (ascii_equal(*value, "initial"_str)) {
+            def.inherit_color = false;
+        } else if (!defaulted(*value) && !ascii_equal(*value, "currentColor"_str)) {
+            auto color = rstd_try(color_paint(*value), Err(Problem{_e, "color"_str}));
+            if (color.kind == PaintKind::None)
+                return Err(Problem{ErrorCode::InvalidValue, "color"_str});
+            def.inherit_color = false;
+            def.color = Some(Color(color.color));
+        }
+    }
+    return Ok(rstd::move(def));
 }
 
 void resolve_current_color(Paint &paint, Option<Color> color) {
@@ -520,15 +707,20 @@ struct Reader {
     XML_Parser parser;
     Vec<Scope> scopes;
     Vec<Shape> shapes;
+    GradientTable gradients;
     Viewport viewport;
     Option<Error> failure;
     usize elements{}, commands{};
 
     ~Reader() { XML_ParserFree(parser); }
 
+    auto position() const -> SourcePosition {
+        return {usize(XML_GetCurrentLineNumber(parser)), usize(XML_GetCurrentColumnNumber(parser) + 1)};
+    }
+
     auto error(Problem problem) const -> Error {
-        return {problem.code, usize(XML_GetCurrentLineNumber(parser)), usize(XML_GetCurrentColumnNumber(parser) + 1),
-                String::make(problem.detail)};
+        const auto source = position();
+        return {problem.code, source.line, source.column, String::make(problem.detail)};
     }
 
     void stop(Problem problem) {
@@ -557,7 +749,22 @@ struct Reader {
             scopes.push(Scope{.skipped = true});
             return Ok(empty{});
         }
-        if (!root && !parent.container)
+        if (*element == Element::Stop) {
+            if (!parent.gradient)
+                return Err(Problem{ErrorCode::InvalidValue, "stop parent"_str});
+            auto declarations = rstd_try(attributes.declarations(*element));
+            for (unsigned i = 0; i < unsigned(Property::Count); ++i) {
+                const auto property = Property(i);
+                if (declarations[property] && property != Property::Color && property != Property::StopColor &&
+                    property != Property::StopOpacity)
+                    return Err(Problem{ErrorCode::Unsupported, property_names[i]});
+            }
+            (void)rstd_try(gradients.add_stop(*parent.gradient, rstd_try(stop_definition(attributes, declarations))),
+                           Err(Problem{_e, "gradient stops"_str}));
+            scopes.push({});
+            return Ok(empty{});
+        }
+        if (!root && (!parent.container || parent.gradient))
             return Err(Problem{ErrorCode::InvalidValue, "shape child"_str});
 
         auto declarations = rstd_try(attributes.declarations(*element));
@@ -567,8 +774,18 @@ struct Reader {
         for (unsigned i = 0; i < unsigned(Property::Count); ++i) {
             auto property = Property(i);
             if (auto value = declarations[property])
-                rstd_try(apply_property(style, transform, display, property, *value),
+                rstd_try(apply_property(style, transform, display, property, *value, gradients, position()),
                          Err(Problem{_e, property_names[i]}));
+        }
+        if (is_gradient(*element)) {
+            const auto id = attributes.find("id"_str).unwrap_or(""_str);
+            const auto index = rstd_try(gradients.reference(id, position()), Err(Problem{_e, "gradient id"_str}));
+            auto definition = rstd_try(gradient_definition(
+                *element, attributes, style, declarations[Property::Transform] ? Some(transform) : Option<Transform>{},
+                gradients, position()));
+            (void)rstd_try(gradients.set(index, rstd::move(definition)), Err(Problem{_e, "gradient id"_str}));
+            scopes.push(Scope{.style = style, .container = true, .hidden = true, .gradient = Some(usize(index))});
+            return Ok(empty{});
         }
         transform = parent.transform * transform;
         if (!valid(transform))
@@ -578,8 +795,9 @@ struct Reader {
             viewport.transform = transform;
             transform = {};
         }
-        const bool container = root || *element == Element::Group;
-        if (display && !container && style.visible) {
+        const bool container = root || *element == Element::Group || *element == Element::Defs;
+        const bool hidden = parent.hidden || !display || *element == Element::Defs;
+        if (!hidden && !container && style.visible) {
             auto path = rstd_try(shape_path(*element, attributes));
             if (path.len() > max_commands - commands)
                 return Err(Problem{ErrorCode::Limit, "document path commands"_str});
@@ -591,10 +809,12 @@ struct Reader {
                 auto stroke = style.stroke;
                 resolve_current_color(fill, style.color);
                 resolve_current_color(stroke.paint, style.color);
-                shapes.push(Shape{rstd::move(path), transform, fill, style.fill_rule, stroke});
+                const auto bounds =
+                    rstd_try(detail::path_bounds(path.as_slice()), Err(Problem{_e, "shape bounds"_str}));
+                shapes.push(Shape{rstd::move(path), transform, fill, style.fill_rule, stroke, bounds});
             }
         }
-        scopes.push(Scope{style, transform, !display, container});
+        scopes.push(Scope{.style = style, .transform = transform, .container = container, .hidden = hidden});
         return Ok(empty{});
     }
 
@@ -635,7 +855,7 @@ auto read(slice<u8> bytes) -> Result<Document, Error> {
     auto parser = XML_ParserCreateNS("UTF-8", namespace_separator);
     if (!parser)
         return Err(Error{ErrorCode::Limit, {}, {}, String::make("XML parser allocation"_str)});
-    Reader reader{parser, {}, {}, {}, {}, {}, {}};
+    Reader reader{.parser = parser};
     XML_SetUserData(parser, &reader);
     XML_SetElementHandler(parser, Reader::start_element, Reader::end_element);
     XML_SetStartDoctypeDeclHandler(parser, Reader::start_doctype);
@@ -649,6 +869,7 @@ auto read(slice<u8> bytes) -> Result<Document, Error> {
         return Err(reader.error(
             {code == XML_ERROR_NO_MEMORY ? ErrorCode::Limit : ErrorCode::Xml, xml_text(XML_ErrorString(code))}));
     }
-    return Ok(Document::make(rstd::move(reader.viewport), rstd::move(reader.shapes)));
+    auto gradients = rstd_try(reader.gradients.finish());
+    return Ok(Document::make(rstd::move(reader.viewport), rstd::move(reader.shapes), rstd::move(gradients)));
 }
 } // namespace vecsvg

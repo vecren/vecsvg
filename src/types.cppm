@@ -31,7 +31,7 @@ struct PathCommand {
 enum class FillRule { NonZero, EvenOdd };
 enum class LineCap { Butt, Round, Square };
 enum class LineJoin { Miter, Round, Bevel };
-enum class PaintKind { None, Color, CurrentColor };
+enum class PaintKind { None, Color, CurrentColor, Gradient };
 
 struct Color {
     double r{}, g{}, b{}, a{1};
@@ -41,6 +41,7 @@ struct Paint {
     PaintKind kind{PaintKind::Color};
     Color color{};
     double opacity{1};
+    usize gradient{};
 };
 
 struct Stroke {
@@ -56,6 +57,41 @@ struct Shape {
     Paint fill{};
     FillRule fill_rule{FillRule::NonZero};
     Stroke stroke{};
+    Rect bounds{};
+};
+
+enum class GradientKind { Linear, Radial };
+enum class GradientUnits { ObjectBoundingBox, UserSpaceOnUse };
+enum class GradientSpread { Pad, Repeat, Reflect };
+enum class GradientInterpolation { Srgb, LinearRgb };
+
+struct GradientLength {
+    double value{};
+    bool percentage{};
+};
+
+struct GradientStop {
+    double offset{};
+    Paint paint;
+};
+
+struct GradientGeometry {
+    GradientKind kind{GradientKind::Linear};
+    Point start, end;
+    double start_radius{}, end_radius{};
+    Transform transform{};
+};
+
+struct Gradient {
+    GradientKind kind{GradientKind::Linear};
+    GradientUnits units{GradientUnits::ObjectBoundingBox};
+    GradientSpread spread{GradientSpread::Pad};
+    GradientInterpolation interpolation{GradientInterpolation::Srgb};
+    GradientLength x1, y1, x2, y2, r1, r2;
+    Transform transform{};
+    Vec<GradientStop> stops;
+
+    auto resolve(Rect object_bounds, Size svg_user_viewport) const -> Option<GradientGeometry>;
 };
 
 enum class Align { Min, Mid, Max };
@@ -69,6 +105,7 @@ struct Viewport {
     Transform transform{};
 
     auto intrinsic_size() const -> Option<Size>;
+    auto user_size(Size target) const -> Size;
     auto mapping(Rect target) const -> Transform;
 };
 
@@ -84,13 +121,14 @@ class Document {
     struct Data {
         Viewport viewport;
         Vec<Shape> shapes;
+        Vec<Gradient> gradients;
     };
 
     rstd::sync::Arc<Data> data_;
     explicit Document(rstd::sync::Arc<Data> data) : data_(rstd::move(data)) {}
     friend auto read(slice<u8>) -> Result<Document, Error>;
 
-    static auto make(Viewport viewport, Vec<Shape> shapes) -> Document;
+    static auto make(Viewport viewport, Vec<Shape> shapes, Vec<Gradient> gradients) -> Document;
 
   public:
     Document(const Document &other) : data_(other.data_.clone()) {}
@@ -104,5 +142,6 @@ class Document {
 
     auto viewport() const -> const Viewport & { return data_->viewport; }
     auto shapes() const -> slice<Shape> { return data_->shapes.as_slice(); }
+    auto gradients() const -> slice<Gradient> { return data_->gradients.as_slice(); }
 };
 }
