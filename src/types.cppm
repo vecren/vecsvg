@@ -125,11 +125,11 @@ struct FilterPrimitive {
     double matrix[20]{}, coefficients[4]{};
     BlendMode blend{BlendMode::Normal};
     CompositeMode composite{CompositeMode::Over};
+    GradientInterpolation interpolation{GradientInterpolation::LinearRgb};
 };
 
 struct FilterGraph {
     Vec<FilterPrimitive> steps;
-    GradientInterpolation interpolation{GradientInterpolation::LinearRgb};
 };
 
 enum class DrawKind { Shape, Fill, Stroke, BeginLayer, BeginMask, EndLayer };
@@ -146,6 +146,8 @@ struct Layer {
     Option<Rect> region;
     Transform transform;
     Option<usize> clip;
+    GradientInterpolation blend_space{GradientInterpolation::Srgb};
+    GradientInterpolation mask_space{GradientInterpolation::Srgb};
 };
 
 struct Pattern {

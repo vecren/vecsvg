@@ -64,6 +64,8 @@ enum class Property {
     MarkerStart,
     MarkerMid,
     MarkerEnd,
+    FloodColor,
+    FloodOpacity,
     Count,
 };
 

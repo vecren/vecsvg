@@ -581,7 +581,7 @@ TEST(SvgReader, ResolvesFilterInputsAndPrimitiveUnits) {
     const auto &filter = result->filters()[*layer.filter];
     const auto &steps = filter.steps;
     ASSERT_EQ(steps.len(), usize(6));
-    EXPECT_EQ(filter.interpolation, GradientInterpolation::Srgb);
+    EXPECT_EQ(steps[usize(1)].interpolation, GradientInterpolation::Srgb);
     EXPECT_EQ(steps[usize()].input, usize(1));
     EXPECT_EQ(steps[usize()].x, 20.);
     EXPECT_EQ(steps[usize()].y, 5.);
@@ -594,4 +594,32 @@ TEST(SvgReader, ResolvesFilterInputsAndPrimitiveUnits) {
     EXPECT_EQ(steps[usize(4)].input, usize(0));
     EXPECT_EQ(steps[usize(4)].input2, usize(5));
     EXPECT_EQ(steps[usize(5)].input, usize(6));
+}
+
+TEST(SvgReader, ResolvesColorSpacesAtTheirEffects) {
+    auto result = svg(R"svg(<svg viewBox="0 0 100 100" color-interpolation="linearRGB"
+                                  color-interpolation-filters="sRGB" color="rgb(0 255 0 / .5)">
+        <defs>
+            <mask id="m"><rect width="20" height="20" fill="#808080"/></mask>
+            <filter id="f">
+                <feFlood flood-color="red" style="flood-color: currentColor; flood-opacity: 50%"/>
+                <feColorMatrix color-interpolation-filters="sRGB" style="color-interpolation-filters: linearRGB"/>
+                <feComposite in2="SourceGraphic" color-interpolation-filters="unset"/>
+            </filter>
+        </defs>
+        <rect width="20" height="20" mix-blend-mode="screen" style="color-interpolation: sRGB"
+              mask="url(#m)" filter="url(#f)"/>
+    </svg>)svg"_str);
+    ASSERT_TRUE(result.is_ok());
+    const auto &layer = result->layers()[usize()];
+    EXPECT_EQ(layer.blend, BlendMode::Screen);
+    EXPECT_EQ(layer.blend_space, GradientInterpolation::Srgb);
+    EXPECT_EQ(layer.mask_space, GradientInterpolation::LinearRgb);
+    ASSERT_TRUE(layer.filter);
+    const auto &steps = result->filters()[*layer.filter].steps;
+    ASSERT_EQ(steps.len(), usize(3));
+    EXPECT_EQ(steps[usize()].color.g, 1.);
+    EXPECT_EQ(steps[usize()].color.a, .25);
+    EXPECT_EQ(steps[usize(1)].interpolation, GradientInterpolation::LinearRgb);
+    EXPECT_EQ(steps[usize(2)].interpolation, GradientInterpolation::Srgb);
 }

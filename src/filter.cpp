@@ -5,7 +5,6 @@ module vecsvg;
 import :filter;
 import :content;
 import :geometry;
-import licolor;
 import rstd;
 
 using namespace rstd::prelude;
@@ -85,49 +84,6 @@ auto blur_axes(const Attributes &attrs, double fallback) -> Result<Size, FilterP
     if (x < 0 || y < 0)
         return Err(FilterProblem{ErrorCode::InvalidValue, key});
     return Ok(Size{x, y});
-}
-
-auto flood(const Attributes &attrs) -> Result<Color, FilterProblem> {
-    auto text = attrs.get("flood-color"_str, "black"_str);
-    auto opacity = attrs.get("flood-opacity"_str, "1"_str);
-    auto css = attrs.get("style"_str).trim_ascii();
-    while (!css.is_empty()) {
-        auto declaration = css;
-        if (auto split = css.split_once(";"_str)) {
-            auto [first, rest] = *split;
-            declaration = first;
-            css = rest.trim_ascii();
-        } else {
-            css = {};
-        }
-        if (declaration.trim_ascii().is_empty())
-            continue;
-        auto pair = declaration.split_once(":"_str);
-        if (!pair)
-            return Err(FilterProblem{ErrorCode::InvalidValue, "style"_str});
-        auto [name, value] = *pair;
-        name = name.trim_ascii();
-        if (name == "flood-color"_str)
-            text = value.trim_ascii();
-        else if (name == "flood-opacity"_str)
-            opacity = value.trim_ascii();
-        else
-            return Err(FilterProblem{ErrorCode::Unsupported, name});
-    }
-    auto parsed = licolor::css::parse_color(text);
-    if (parsed.is_err())
-        return Err(FilterProblem{ErrorCode::InvalidValue, "flood-color"_str});
-    auto color = licolor::css::resolve(parsed.unwrap());
-    if (color.is_err())
-        return Err(FilterProblem{ErrorCode::Unsupported, "flood-color"_str});
-    auto mapped = licolor::css::map_to_gamut(color.unwrap(), licolor::css::Space::Srgb);
-    auto alpha = licolor::css::parse_opacity(opacity);
-    if (!mapped || alpha.is_err())
-        return Err(FilterProblem{ErrorCode::InvalidValue, "flood-opacity"_str});
-    const auto &value = *mapped;
-    return Ok(Color{value.channels[0].to_primitive(), value.channels[1].to_primitive(),
-                    value.channels[2].to_primitive(),
-                    (value.alpha * licolor::css::compute_opacity(alpha.unwrap())).to_primitive()});
 }
 
 auto color_matrix(Attributes attrs, FilterPrimitive &op) -> Result<empty, FilterProblem> {
@@ -219,7 +175,8 @@ void FilterBuilder::name(ref<str> text, usize value) {
         names_.push({String::make(text), value});
 }
 
-auto FilterBuilder::start(ref<str> tag, slice<FilterAttribute> attributes) -> Result<empty, FilterProblem> {
+auto FilterBuilder::start(ref<str> tag, slice<FilterAttribute> attributes, GradientInterpolation interpolation,
+                          Color flood_color) -> Result<empty, FilterProblem> {
     Attributes attrs{attributes};
     if (merge_) {
         if (tag != "feMergeNode"_str)
@@ -229,13 +186,16 @@ auto FilterBuilder::start(ref<str> tag, slice<FilterAttribute> attributes) -> Re
         const auto layer = text.is_empty() ? merge_->input : rstd_try(input(text));
         auto output = layer;
         if (merge_->combined)
-            output = rstd_try(append({.kind = FilterKind::Composite, .input = layer, .input2 = *merge_->combined}));
+            output = rstd_try(append({.kind = FilterKind::Composite,
+                                      .input = layer,
+                                      .input2 = *merge_->combined,
+                                      .interpolation = merge_->interpolation}));
         merge_->combined = Some(usize(output));
         return Ok(empty{});
     }
     if (tag == "feMerge"_str) {
         (void)rstd_try(attrs.allowed({"result"_str}));
-        merge_ = Some(Merge{rstd_try(input({})), None(), String::make(attrs.get("result"_str))});
+        merge_ = Some(Merge{rstd_try(input({})), None(), String::make(attrs.get("result"_str)), interpolation});
         return Ok(empty{});
     }
 
@@ -260,9 +220,9 @@ auto FilterBuilder::start(ref<str> tag, slice<FilterAttribute> attributes) -> Re
         op.kind = FilterKind::ColorMatrix;
         (void)rstd_try(color_matrix(attrs, op));
     } else if (tag == "feFlood"_str) {
-        (void)rstd_try(attrs.allowed({"result"_str, "flood-color"_str, "flood-opacity"_str, "style"_str}));
+        (void)rstd_try(attrs.allowed({"result"_str}));
         op.kind = FilterKind::Flood;
-        op.color = rstd_try(flood(attrs));
+        op.color = flood_color;
     } else if (tag == "feComposite"_str) {
         (void)rstd_try(
             attrs.allowed({"in"_str, "in2"_str, "result"_str, "operator"_str, "k1"_str, "k2"_str, "k3"_str, "k4"_str}));
@@ -275,25 +235,30 @@ auto FilterBuilder::start(ref<str> tag, slice<FilterAttribute> attributes) -> Re
         op.input2 = rstd_try(input(attrs.get("in2"_str)));
         op.blend = rstd_try(parse_blend(attrs.get("mode"_str, "normal"_str)), Err(FilterProblem{_e, "mode"_str}));
     } else if (tag == "feDropShadow"_str) {
-        (void)rstd_try(attrs.allowed({"in"_str, "result"_str, "dx"_str, "dy"_str, "stdDeviation"_str, "flood-color"_str,
-                                      "flood-opacity"_str, "style"_str}));
+        (void)rstd_try(attrs.allowed({"in"_str, "result"_str, "dx"_str, "dy"_str, "stdDeviation"_str}));
         const auto original = op.input;
         const auto size = rstd_try(blur_axes(attrs, 2));
         const auto dx = rstd_try(attrs.number("dx"_str, 2)), dy = rstd_try(attrs.number("dy"_str, 2));
-        const auto color = rstd_try(flood(attrs));
         FilterPrimitive alpha{.kind = FilterKind::ColorMatrix, .input = original};
         alpha.matrix[18] = 1;
         const auto mask = rstd_try(append(alpha));
-        const auto blurred =
-            rstd_try(append({.kind = FilterKind::Blur, .input = mask, .x = size.width, .y = size.height}));
+        const auto blurred = rstd_try(append({.kind = FilterKind::Blur,
+                                              .input = mask,
+                                              .x = size.width,
+                                              .y = size.height,
+                                              .interpolation = interpolation}));
         const auto shifted = rstd_try(append({.kind = FilterKind::Offset, .input = blurred, .x = dx, .y = dy}));
-        const auto ink = rstd_try(append({.kind = FilterKind::Flood, .color = color}));
-        const auto shadow = rstd_try(
-            append({.kind = FilterKind::Composite, .input = ink, .input2 = shifted, .composite = CompositeMode::In}));
+        const auto ink = rstd_try(append({.kind = FilterKind::Flood, .color = flood_color}));
+        const auto shadow = rstd_try(append({.kind = FilterKind::Composite,
+                                             .input = ink,
+                                             .input2 = shifted,
+                                             .composite = CompositeMode::In,
+                                             .interpolation = interpolation}));
         op = {.kind = FilterKind::Composite, .input = original, .input2 = shadow};
     } else {
         return Err(FilterProblem{ErrorCode::Unsupported, tag});
     }
+    op.interpolation = interpolation;
     name(result_name, rstd_try(append(op)));
     return Ok(empty{});
 }

@@ -67,6 +67,8 @@ constexpr ref<str> property_names[]{
     "marker-start"_str,
     "marker-mid"_str,
     "marker-end"_str,
+    "flood-color"_str,
+    "flood-opacity"_str,
 };
 static_assert(sizeof(property_names) / sizeof(property_names[0]) == unsigned(Property::Count));
 
@@ -350,6 +352,28 @@ auto color_paint(ref<str> value) -> Result<Paint, ErrorCode> {
                      color.channels[2].to_primitive(), color.alpha.to_primitive()}});
 }
 
+auto interpolation_value(ref<str> value, GradientInterpolation initial) -> Result<GradientInterpolation, ErrorCode> {
+    if (ascii_equal(value, "initial"_str) || ascii_equal(value, "auto"_str))
+        return Ok(GradientInterpolation(initial));
+    if (ascii_equal(value, "sRGB"_str))
+        return Ok(GradientInterpolation::Srgb);
+    if (ascii_equal(value, "linearRGB"_str))
+        return Ok(GradientInterpolation::LinearRgb);
+    return Err(ErrorCode::InvalidValue);
+}
+
+auto apply_color(Style &style, ref<str> value) -> Result<empty, ErrorCode> {
+    if (ascii_equal(value, "initial"_str)) {
+        style.color = None();
+    } else if (!ascii_equal(value, "currentColor"_str)) {
+        auto color = rstd_try(color_paint(value));
+        if (color.kind != PaintKind::Color)
+            return Err(ErrorCode::InvalidValue);
+        style.color = Some(color.color);
+    }
+    return Ok(empty{});
+}
+
 auto fragment(ref<str> url) -> Result<ref<str>, ErrorCode> {
     const auto id = url.strip_prefix("#"_str);
     if (!id)
@@ -420,6 +444,8 @@ auto inherited_property(Property property) -> bool {
     case Property::Mask:
     case Property::MaskType:
     case Property::Filter:
+    case Property::FloodColor:
+    case Property::FloodOpacity:
         return false;
     default:
         return true;
@@ -488,15 +514,7 @@ auto apply_property(Style &style, Transform &transform, bool &display, Property 
             return Err(ErrorCode::InvalidValue);
         break;
     case Property::Color:
-        if (initial) {
-            style.color = None();
-        } else if (!ascii_equal(value, "currentColor"_str)) {
-            auto color = rstd_try(color_paint(value));
-            if (color.kind != PaintKind::Color)
-                return Err(ErrorCode::InvalidValue);
-            style.color = Some(color.color);
-        }
-        break;
+        return apply_color(style, value);
     case Property::Transform:
         if (inherit)
             return Err(ErrorCode::Unsupported);
@@ -520,12 +538,7 @@ auto apply_property(Style &style, Transform &transform, bool &display, Property 
             return Err(ErrorCode::InvalidValue);
         break;
     case Property::ColorInterpolation:
-        if (initial || ascii_equal(value, "auto"_str) || ascii_equal(value, "sRGB"_str))
-            style.interpolation = GradientInterpolation::Srgb;
-        else if (ascii_equal(value, "linearRGB"_str))
-            style.interpolation = GradientInterpolation::LinearRgb;
-        else
-            return Err(ErrorCode::InvalidValue);
+        style.interpolation = rstd_try(interpolation_value(value, GradientInterpolation::Srgb));
         break;
     case Property::StopColor:
     case Property::StopOpacity:
@@ -545,6 +558,8 @@ auto apply_property(Style &style, Transform &transform, bool &display, Property 
     case Property::MarkerStart:
     case Property::MarkerMid:
     case Property::MarkerEnd:
+    case Property::FloodColor:
+    case Property::FloodOpacity:
         return Err(ErrorCode::Unsupported);
     case Property::Count:
         break;
@@ -916,15 +931,54 @@ struct Reader {
         if (name.is_empty())
             return Err(Problem{ErrorCode::Unsupported, "filter primitive namespace"_str});
         Vec<FilterAttribute> values;
+        Declarations declarations{};
+        usize count{};
         for (auto attr = attributes.pairs; attr[0]; attr += 2) {
-            if (values.len() == max_attributes)
+            if (++count > max_attributes)
                 return Err(Problem{ErrorCode::Limit, "attributes"_str});
             auto key = xml_text(attr[0]);
-            if (!ignored_attribute(key))
-                values.push({key, xml_text(attr[1]).trim_ascii()});
+            const auto value = xml_text(attr[1]).trim_ascii();
+            if (auto property = property_kind(key, false))
+                declarations.set(*property, value);
+            else if (key != "style"_str && !ignored_attribute(key))
+                values.push({key, value});
         }
-        (void)rstd_try(filter_builder->start(name, values.as_slice()), Err(Problem{_e.code, _e.detail}));
-        scopes.push(Scope{.filter_primitive = true});
+        if (auto style = attributes.find("style"_str))
+            (void)rstd_try(style_declarations(*style, declarations));
+        const bool has_flood = name == "feFlood"_str || name == "feDropShadow"_str;
+        for (unsigned i{}; i < unsigned(Property::Count); ++i) {
+            const auto property = Property(i);
+            if (declarations[property] && property != Property::Color && property != Property::FilterInterpolation &&
+                (!has_flood || (property != Property::FloodColor && property != Property::FloodOpacity)))
+                return Err(Problem{ErrorCode::Unsupported, property_names[i]});
+        }
+        auto style = scopes[scopes.len() - usize(1)].style;
+        const auto inherited = [](ref<str> value) {
+            return ascii_equal(value, "inherit"_str) || ascii_equal(value, "unset"_str);
+        };
+        const auto initial = [](ref<str> value) {
+            return ascii_equal(value, "initial"_str) || ascii_equal(value, "unset"_str);
+        };
+        if (auto value = declarations[Property::Color]; value && !inherited(*value))
+            (void)rstd_try(apply_color(style, *value), Err(Problem{_e, "color"_str}));
+        if (auto value = declarations[Property::FilterInterpolation]; value && !inherited(*value))
+            style.filter_interpolation = rstd_try(interpolation_value(*value, GradientInterpolation::LinearRgb),
+                                                  Err(Problem{_e, "color-interpolation-filters"_str}));
+        Color flood;
+        if (auto value = declarations[Property::FloodColor]; value && !initial(*value)) {
+            auto paint = rstd_try(color_paint(*value), Err(Problem{_e, "flood-color"_str}));
+            if (paint.kind == PaintKind::CurrentColor)
+                flood = style.color.unwrap_or(Color{});
+            else if (paint.kind == PaintKind::Color)
+                flood = paint.color;
+            else
+                return Err(Problem{ErrorCode::InvalidValue, "flood-color"_str});
+        }
+        if (auto value = declarations[Property::FloodOpacity]; value && !initial(*value))
+            flood.a *= rstd_try(opacity(*value), Err(Problem{_e, "flood-opacity"_str}));
+        (void)rstd_try(filter_builder->start(name, values.as_slice(), style.filter_interpolation, flood),
+                       Err(Problem{_e.code, _e.detail}));
+        scopes.push(Scope{.style = style, .filter_primitive = true});
         return Ok(empty{});
     }
 
@@ -953,12 +1007,8 @@ struct Reader {
             node.mask_mode = value == "alpha"_str ? MaskMode::Alpha : MaskMode::Luminance;
             return Ok(empty{});
         case Property::FilterInterpolation:
-            if (reset || value == "auto"_str || value == "linearRGB"_str)
-                node.style.values.filter_interpolation = GradientInterpolation::LinearRgb;
-            else if (value == "sRGB"_str)
-                node.style.values.filter_interpolation = GradientInterpolation::Srgb;
-            else
-                return Err(ErrorCode::InvalidValue);
+            node.style.values.filter_interpolation =
+                rstd_try(interpolation_value(value, GradientInterpolation::LinearRgb));
             return Ok(empty{});
         case Property::ClipPath:
         case Property::Mask:
@@ -1246,7 +1296,6 @@ struct Reader {
         } else if (scope.node && reader.nodes[*scope.node].element == Element::Filter) {
             auto filter = rstd::move(reader.filter_builder).unwrap().finish();
             reader.filter_builder = None();
-            filter.interpolation = scope.style.filter_interpolation;
             reader.filters.push(rstd::move(filter));
         }
     }

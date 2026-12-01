@@ -503,7 +503,7 @@ struct Normalizer {
             return Ok(empty{});
         layer.region = Some(rstd_try(measure_box(node.effect, box, state.viewport, true, node)));
         if (node.effect.object_content && *node.effect.object_content) {
-            FilterGraph scaled{Vec<FilterPrimitive>::from(definition.steps.as_slice()), definition.interpolation};
+            FilterGraph scaled{Vec<FilterPrimitive>::from(definition.steps.as_slice())};
             for (auto &step : scaled.steps)
                 if (step.kind == FilterKind::Blur || step.kind == FilterKind::Offset) {
                     step.x *= box.width;
@@ -741,7 +741,8 @@ struct Normalizer {
         Option<usize> layer;
         if (node.opacity != 1 || node.blend != BlendMode::Normal || node.isolate || links.clip || links.mask ||
             links.filter || symbol_rect)
-            layer = Some(allocate_layer({.opacity = node.opacity, .blend = node.blend, .transform = state.world}));
+            layer = Some(allocate_layer({.opacity = node.opacity, .blend = node.blend, .transform = state.world,
+                                         .blend_space = state.style.interpolation}));
 
         if (kind == Element::Use) {
             if (refs[index].use)
@@ -802,7 +803,9 @@ struct Normalizer {
                 if (links.filter)
                     (void)rstd_try(attach_filter(*links.filter, box, state, options));
                 if (links.mask) {
-                    options.mask = nodes[*links.mask].mask_mode;
+                    const auto &mask = nodes[*links.mask];
+                    options.mask = mask.mask_mode;
+                    options.mask_space = mask.style.apply(mask.inherited_style).interpolation;
                     result.draws.push({DrawKind::BeginMask, *layer});
                     (void)rstd_try(draw_mask(*links.mask, box, state, depth + usize(1)));
                 }
