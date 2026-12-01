@@ -8,6 +8,7 @@ module;
 
 module vecsvg;
 import :reader;
+import :content;
 import :geometry;
 import :gradient;
 import licolor;
@@ -31,51 +32,14 @@ constexpr usize max_elements{8192};
 constexpr usize max_attributes{128};
 constexpr usize max_commands{65536};
 
-enum class Element {
-    Svg,
-    Group,
-    Path,
-    Rect,
-    Circle,
-    Ellipse,
-    Line,
-    Polyline,
-    Polygon,
-    Metadata,
-    Defs,
-    LinearGradient,
-    RadialGradient,
-    Stop
-};
-
-enum class Property {
-    Fill,
-    FillOpacity,
-    FillRule,
-    Stroke,
-    StrokeOpacity,
-    StrokeWidth,
-    LineCap,
-    LineJoin,
-    MiterLimit,
-    Color,
-    Transform,
-    Display,
-    Visibility,
-    Opacity,
-    ColorInterpolation,
-    StopColor,
-    StopOpacity,
-    Count,
-};
-
 constexpr ref<str> property_names[]{
     "fill"_str,           "fill-opacity"_str,    "fill-rule"_str,
     "stroke"_str,         "stroke-opacity"_str,  "stroke-width"_str,
     "stroke-linecap"_str, "stroke-linejoin"_str, "stroke-miterlimit"_str,
     "color"_str,          "transform"_str,       "display"_str,
     "visibility"_str,     "opacity"_str,         "color-interpolation"_str,
-    "stop-color"_str,     "stop-opacity"_str,
+    "stop-color"_str,     "stop-opacity"_str,    "clip-rule"_str,
+    "clip-path"_str,
 };
 static_assert(sizeof(property_names) / sizeof(property_names[0]) == unsigned(Property::Count));
 
@@ -84,22 +48,10 @@ struct Problem {
     ref<str> detail;
 };
 
-struct Style {
-    Paint fill;
-    FillRule fill_rule{FillRule::NonZero};
-    Stroke stroke;
-    Option<Color> color;
-    bool visible{true};
-    GradientInterpolation interpolation{GradientInterpolation::Srgb};
-};
-
 struct Scope {
     Style style;
-    Transform transform;
+    Option<usize> node, gradient;
     bool skipped{};
-    bool container{};
-    bool hidden{};
-    Option<usize> gradient;
 };
 
 struct Declarations {
@@ -136,6 +88,12 @@ auto element_kind(ref<str> name) -> Option<Element> {
         return Some(Element::Polygon);
     if (name == "defs"_str)
         return Some(Element::Defs);
+    if (name == "use"_str)
+        return Some(Element::Use);
+    if (name == "symbol"_str)
+        return Some(Element::Symbol);
+    if (name == "clipPath"_str)
+        return Some(Element::ClipPath);
     if (name == "linearGradient"_str)
         return Some(Element::LinearGradient);
     if (name == "radialGradient"_str)
@@ -188,6 +146,14 @@ auto geometry_attribute(Element element, ref<str> name) -> bool {
     case Element::Svg:
         return name == "width"_str || name == "height"_str || name == "viewBox"_str ||
                name == "preserveAspectRatio"_str || name == "x"_str || name == "y"_str;
+    case Element::Symbol:
+        return name == "width"_str || name == "height"_str || name == "viewBox"_str ||
+               name == "preserveAspectRatio"_str;
+    case Element::Use:
+        return name == "href"_str || name == xlink_href || name == "x"_str || name == "y"_str || name == "width"_str ||
+               name == "height"_str;
+    case Element::ClipPath:
+        return name == "clipPathUnits"_str;
     case Element::Path:
         return name == "d"_str;
     case Element::Rect:
@@ -331,10 +297,15 @@ auto fragment(ref<str> url) -> Result<ref<str>, ErrorCode> {
     return Ok(ref<str>(*id));
 }
 
-auto paint(ref<str> value, GradientTable &gradients, SourcePosition position) -> Result<Paint, ErrorCode> {
+auto url_prefix(ref<str> value) -> bool {
     const auto open = value.get(usize(), usize(4));
-    if (!open || !ascii_equal(*open, "url("_str))
-        return color_paint(value);
+    return open && ascii_equal(*open, "url("_str);
+}
+
+auto url_reference(ref<str> value) -> Result<ref<str>, ErrorCode> {
+    if (!url_prefix(value))
+        return Err(ErrorCode::Unsupported);
+    const auto open = value.get(usize(), usize(4));
     auto url_end = value.strip_prefix(*open)->split_once(")"_str);
     if (!url_end)
         return Err(ErrorCode::InvalidValue);
@@ -350,8 +321,28 @@ auto paint(ref<str> value, GradientTable &gradients, SourcePosition position) ->
             url = *unquoted;
             break;
         }
-    const auto id = rstd_try(fragment(url));
-    return Ok(Paint{.kind = PaintKind::Gradient, .gradient = rstd_try(gradients.reference(id, position))});
+    return fragment(url);
+}
+
+auto paint(ref<str> value, GradientTable &gradients, SourcePosition position) -> Result<Paint, ErrorCode> {
+    if (!url_prefix(value))
+        return color_paint(value);
+    return Ok(Paint{.kind = PaintKind::Gradient,
+                    .gradient = rstd_try(gradients.reference(rstd_try(url_reference(value)), position))});
+}
+
+auto inherited_property(Property property) -> bool {
+    switch (property) {
+    case Property::Transform:
+    case Property::Display:
+    case Property::Opacity:
+    case Property::StopColor:
+    case Property::StopOpacity:
+    case Property::ClipPath:
+        return false;
+    default:
+        return true;
+    }
 }
 
 auto apply_property(Style &style, Transform &transform, bool &display, Property property, ref<str> value,
@@ -359,10 +350,6 @@ auto apply_property(Style &style, Transform &transform, bool &display, Property 
     const auto initial = ascii_equal(value, "initial"_str);
     const auto unset = ascii_equal(value, "unset"_str);
     const auto inherit = ascii_equal(value, "inherit"_str);
-    const bool inherited =
-        property != Property::Transform && property != Property::Display && property != Property::Opacity;
-    if (inherited && (inherit || unset))
-        return Ok(empty{});
     switch (property) {
     case Property::Fill:
     case Property::Stroke: {
@@ -379,13 +366,16 @@ auto apply_property(Style &style, Transform &transform, bool &display, Property 
             initial ? 1 : rstd_try(opacity(value));
         break;
     case Property::FillRule:
+    case Property::ClipRule: {
+        auto &rule = property == Property::FillRule ? style.fill_rule : style.clip_rule;
         if (initial || ascii_equal(value, "nonzero"_str))
-            style.fill_rule = FillRule::NonZero;
+            rule = FillRule::NonZero;
         else if (ascii_equal(value, "evenodd"_str))
-            style.fill_rule = FillRule::EvenOdd;
+            rule = FillRule::EvenOdd;
         else
             return Err(ErrorCode::InvalidValue);
         break;
+    }
     case Property::StrokeWidth:
         style.stroke.width = initial ? 1 : rstd_try(absolute_length(value));
         if (style.stroke.width < 0)
@@ -462,6 +452,7 @@ auto apply_property(Style &style, Transform &transform, bool &display, Property 
         break;
     case Property::StopColor:
     case Property::StopOpacity:
+    case Property::ClipPath:
         return Err(ErrorCode::Unsupported);
     case Property::Count:
         break;
@@ -560,13 +551,6 @@ auto stop_definition(const Attributes &attributes, Declarations &declarations) -
         }
     }
     return Ok(rstd::move(def));
-}
-
-void resolve_current_color(Paint &paint, Option<Color> color) {
-    if (paint.kind == PaintKind::CurrentColor && color) {
-        paint.kind = PaintKind::Color;
-        paint.color = *color;
-    }
 }
 
 auto next_word(ref<str> &value) -> ref<str> {
@@ -706,7 +690,8 @@ auto valid(Transform value) -> bool {
 struct Reader {
     XML_Parser parser;
     Vec<Scope> scopes;
-    Vec<Shape> shapes;
+    Vec<SourceNode> nodes;
+    ElementIds ids{ElementIds::make()};
     GradientTable gradients;
     Viewport viewport;
     Option<Error> failure;
@@ -728,6 +713,17 @@ struct Reader {
         XML_StopParser(parser, XML_FALSE);
     }
 
+    auto add(SourceNode node, const Attributes &attributes, Option<usize> parent) -> Result<usize, Problem> {
+        const auto index = nodes.len();
+        if (auto id = attributes.find("id"_str); id && !id->is_empty())
+            if (ids.insert(String::make(*id), index))
+                return Err(Problem{ErrorCode::InvalidValue, "duplicate SVG id"_str});
+        if (parent)
+            nodes[*parent].children.push(usize(index));
+        nodes.push(rstd::move(node));
+        return Ok(usize(index));
+    }
+
     auto start(ref<str> raw_name, const Attributes &attributes) -> Result<empty, Problem> {
         if (scopes.len() >= max_depth)
             return Err(Problem{ErrorCode::Limit, "element depth"_str});
@@ -746,13 +742,17 @@ struct Reader {
         if (!element || (!root && *element == Element::Svg))
             return Err(Problem{ErrorCode::Unsupported, name.unwrap_or(raw_name)});
         if (*element == Element::Metadata) {
+            // Metadata is unavailable as a graphics target, but its ID still belongs to this document.
+            if (auto id = attributes.find("id"_str); id && !id->is_empty())
+                (void)rstd_try(add({.element = *element, .position = position()}, attributes, parent.node));
             scopes.push(Scope{.skipped = true});
             return Ok(empty{});
         }
+
+        auto declarations = rstd_try(attributes.declarations(*element));
         if (*element == Element::Stop) {
             if (!parent.gradient)
                 return Err(Problem{ErrorCode::InvalidValue, "stop parent"_str});
-            auto declarations = rstd_try(attributes.declarations(*element));
             for (unsigned i = 0; i < unsigned(Property::Count); ++i) {
                 const auto property = Property(i);
                 if (declarations[property] && property != Property::Color && property != Property::StopColor &&
@@ -761,60 +761,88 @@ struct Reader {
             }
             (void)rstd_try(gradients.add_stop(*parent.gradient, rstd_try(stop_definition(attributes, declarations))),
                            Err(Problem{_e, "gradient stops"_str}));
-            scopes.push({});
+            auto index = rstd_try(add({.element = *element, .position = position()}, attributes, parent.node));
+            scopes.push(Scope{.node = Some(index)});
             return Ok(empty{});
         }
-        if (!root && (!parent.container || parent.gradient))
+        if (!root && (!parent.node || !is_container(nodes[*parent.node].element)))
             return Err(Problem{ErrorCode::InvalidValue, "shape child"_str});
+        if (parent.node && nodes[*parent.node].element == Element::ClipPath && !is_basic_shape(*element) &&
+            *element != Element::Use)
+            return Err(Problem{ErrorCode::Unsupported, "clipPath child"_str});
 
-        auto declarations = rstd_try(attributes.declarations(*element));
-        auto style = parent.style;
-        Transform transform;
-        bool display = true;
+        SourceNode node{.element = *element,
+                        .position = position(),
+                        .inherited_clip_rule = parent.style.clip_rule,
+                        .inherited_visibility = parent.style.visible};
         for (unsigned i = 0; i < unsigned(Property::Count); ++i) {
-            auto property = Property(i);
-            if (auto value = declarations[property])
-                rstd_try(apply_property(style, transform, display, property, *value, gradients, position()),
-                         Err(Problem{_e, property_names[i]}));
+            const auto property = Property(i);
+            auto value = declarations[property];
+            if (!value)
+                continue;
+            if (property == Property::ClipPath) {
+                if (!ascii_equal(*value, "none"_str) && !ascii_equal(*value, "initial"_str) &&
+                    !ascii_equal(*value, "unset"_str))
+                    node.clip = Some(String::make(rstd_try(url_reference(*value), Err(Problem{_e, "clip-path"_str}))));
+                continue;
+            }
+            const bool inherited = inherited_property(property);
+            if (inherited && (ascii_equal(*value, "inherit"_str) || ascii_equal(*value, "unset"_str) ||
+                              (property == Property::Color && ascii_equal(*value, "currentColor"_str))))
+                continue;
+            rstd_try(apply_property(node.style.values, node.transform, node.display, property, *value, gradients,
+                                    position()),
+                     Err(Problem{_e, property_names[i]}));
+            if (inherited)
+                node.style.set(property);
         }
+        const auto style = node.style.apply(parent.style);
         if (is_gradient(*element)) {
             const auto id = attributes.find("id"_str).unwrap_or(""_str);
             const auto index = rstd_try(gradients.reference(id, position()), Err(Problem{_e, "gradient id"_str}));
             auto definition = rstd_try(gradient_definition(
-                *element, attributes, style, declarations[Property::Transform] ? Some(transform) : Option<Transform>{},
-                gradients, position()));
+                *element, attributes, style,
+                declarations[Property::Transform] ? Some(node.transform) : Option<Transform>{}, gradients, position()));
             (void)rstd_try(gradients.set(index, rstd::move(definition)), Err(Problem{_e, "gradient id"_str}));
-            scopes.push(Scope{.style = style, .container = true, .hidden = true, .gradient = Some(usize(index))});
+            auto owner = rstd_try(add(rstd::move(node), attributes, parent.node));
+            scopes.push(Scope{style, Some(owner), Some(usize(index))});
             return Ok(empty{});
         }
-        transform = parent.transform * transform;
-        if (!valid(transform))
-            return Err(Problem{ErrorCode::InvalidValue, "transform"_str});
+
         if (root) {
             viewport = rstd_try(root_viewport(attributes));
-            viewport.transform = transform;
-            transform = {};
-        }
-        const bool container = root || *element == Element::Group || *element == Element::Defs;
-        const bool hidden = parent.hidden || !display || *element == Element::Defs;
-        if (!hidden && !container && style.visible) {
-            auto path = rstd_try(shape_path(*element, attributes));
-            if (path.len() > max_commands - commands)
-                return Err(Problem{ErrorCode::Limit, "document path commands"_str});
-            commands += path.len();
-            if (!path.is_empty()) {
-                auto fill = style.fill;
-                if (*element == Element::Line)
-                    fill.kind = PaintKind::None;
-                auto stroke = style.stroke;
-                resolve_current_color(fill, style.color);
-                resolve_current_color(stroke.paint, style.color);
-                const auto bounds =
-                    rstd_try(detail::path_bounds(path.as_slice()), Err(Problem{_e, "shape bounds"_str}));
-                shapes.push(Shape{rstd::move(path), transform, fill, style.fill_rule, stroke, bounds});
+            viewport.transform = node.transform;
+            node.transform = {};
+        } else if (*element == Element::Use || *element == Element::Symbol) {
+            node.viewport = rstd_try(root_viewport(attributes));
+            if (*element == Element::Use) {
+                const auto x = rstd_try(attributes.length("x"_str)).unwrap_or(0);
+                const auto y = rstd_try(attributes.length("y"_str)).unwrap_or(0);
+                node.transform = node.transform * Transform{1, 0, 0, 1, x, y};
+                auto href = attributes.find("href"_str);
+                if (!href)
+                    href = attributes.find(xlink_href);
+                if (href && !href->is_empty())
+                    node.href = Some(String::make(rstd_try(fragment(*href), Err(Problem{_e, "use href"_str}))));
             }
+        } else if (*element == Element::ClipPath) {
+            if (auto units = attributes.find("clipPathUnits"_str)) {
+                if (*units == "objectBoundingBox"_str)
+                    node.object_box = true;
+                else if (*units != "userSpaceOnUse"_str)
+                    return Err(Problem{ErrorCode::InvalidValue, "clipPathUnits"_str});
+            }
+        } else if (is_basic_shape(*element)) {
+            node.path = rstd_try(shape_path(*element, attributes));
+            if (node.path.len() > max_commands - commands)
+                return Err(Problem{ErrorCode::Limit, "source path commands"_str});
+            commands += node.path.len();
+            node.bounds = rstd_try(detail::path_bounds(node.path.as_slice()), Err(Problem{_e, "shape bounds"_str}));
         }
-        scopes.push(Scope{.style = style, .transform = transform, .container = container, .hidden = hidden});
+        if (!valid(node.transform))
+            return Err(Problem{ErrorCode::InvalidValue, "transform"_str});
+        auto index = rstd_try(add(rstd::move(node), attributes, parent.node));
+        scopes.push(Scope{style, Some(index)});
         return Ok(empty{});
     }
 
@@ -870,6 +898,8 @@ auto read(slice<u8> bytes) -> Result<Document, Error> {
             {code == XML_ERROR_NO_MEMORY ? ErrorCode::Limit : ErrorCode::Xml, xml_text(XML_ErrorString(code))}));
     }
     auto gradients = rstd_try(reader.gradients.finish());
-    return Ok(Document::make(rstd::move(reader.viewport), rstd::move(reader.shapes), rstd::move(gradients)));
+    auto content = rstd_try(normalize_content(reader.nodes.as_slice(), reader.ids, reader.viewport));
+    return Ok(Document::make(rstd::move(reader.viewport), rstd::move(content.shapes), rstd::move(gradients),
+                             rstd::move(content.clips)));
 }
 } // namespace vecsvg

@@ -547,17 +547,27 @@ struct BoundsAxis {
 };
 } // namespace
 
-auto path_bounds(slice<PathCommand> path) -> Result<Rect, ErrorCode> {
+auto path_bounds(slice<PathCommand> path, Transform transform) -> Result<Rect, ErrorCode> {
     BoundsAxis x, y;
     Point pen{}, origin{};
+    const auto map = [transform](Point p) -> Point {
+        return {transform.a * p.x + transform.c * p.y + transform.e,
+                transform.b * p.x + transform.d * p.y + transform.f};
+    };
     for (const auto &command : path) {
         if (command.verb == PathVerb::Move) {
-            pen = origin = command.end;
+            pen = origin = map(command.end);
             continue;
         }
-        const auto end = command.verb == PathVerb::Close ? origin : command.end;
-        x.segment(pen.x, end.x, command.control1.x, command.control2.x, command.verb);
-        y.segment(pen.y, end.y, command.control1.y, command.control2.y, command.verb);
+        const auto end = command.verb == PathVerb::Close ? origin : map(command.end);
+        const auto a = map(command.control1), b = map(command.control2);
+        if (!f64(pen.x).is_finite() || !f64(pen.y).is_finite() || !f64(end.x).is_finite() || !f64(end.y).is_finite() ||
+            (command.verb == PathVerb::Quadratic && (!f64(a.x).is_finite() || !f64(a.y).is_finite())) ||
+            (command.verb == PathVerb::Cubic &&
+             (!f64(a.x).is_finite() || !f64(a.y).is_finite() || !f64(b.x).is_finite() || !f64(b.y).is_finite())))
+            return Err(ErrorCode::InvalidValue);
+        x.segment(pen.x, end.x, a.x, b.x, command.verb);
+        y.segment(pen.y, end.y, a.y, b.y, command.verb);
         pen = end;
     }
     const auto width = x.maximum - x.minimum, height = y.maximum - y.minimum;

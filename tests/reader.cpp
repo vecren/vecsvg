@@ -257,3 +257,166 @@ TEST(SvgReader, GradientDiagnosticsAndEmptyCoordinates) {
 }
 
 int main() { return rstd::test::run_registered().to_primitive(); }
+
+TEST(SvgReader, UseExpandsForwardReferencesInOrderAndInheritsHostStyle) {
+    auto result = svg(R"svg(
+        <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+          <use href="#bundle" x="3" y="4" transform="scale(2)" color="red" fill="currentColor" stroke-opacity=".3"/>
+          <g fill="green">
+            <use xlink:href="#original" x="7" style="fill:blue"/>
+          </g>
+          <defs fill="white">
+            <path id="original" d="M0 0H3V4Z" transform="translate(1)" stroke="black"/>
+            <g id="bundle">
+              <use href="#original" x="1"/>
+              <circle r="2" fill="yellow"/>
+            </g>
+          </defs>
+        </svg>)svg"_str);
+    ASSERT_TRUE(result.is_ok());
+    auto shapes = result->shapes();
+    ASSERT_EQ(shapes.len(), usize(3));
+    EXPECT_EQ(shapes[usize(0)].transform.a, 2.);
+    EXPECT_EQ(shapes[usize(0)].transform.e, 10.);
+    EXPECT_EQ(shapes[usize(0)].transform.f, 8.);
+    EXPECT_EQ(shapes[usize(0)].fill.kind, PaintKind::Color);
+    EXPECT_EQ(shapes[usize(0)].fill.color.r, 1.);
+    EXPECT_EQ(shapes[usize(0)].fill.color.g, 0.);
+    EXPECT_EQ(shapes[usize(0)].stroke.paint.opacity, .3);
+    EXPECT_EQ(shapes[usize(1)].fill.color.g, 1.);
+    EXPECT_EQ(shapes[usize(2)].transform.e, 8.);
+    EXPECT_EQ(shapes[usize(2)].fill.color.b, 1.);
+}
+
+TEST(SvgReader, UseSymbolSuppliesItsViewportAndInheritedOverflowClip) {
+    auto result = svg(R"svg(
+        <svg viewBox="0 0 200 100">
+          <use href="#symbol" x="20" y="10" width="40" height="20"/>
+          <use href="#symbol" display="none"/>
+          <symbol id="symbol" viewBox="0 0 10 10" preserveAspectRatio="none" display="none">
+            <rect x="-5" width="20" height="10"/>
+          </symbol>
+        </svg>)svg"_str);
+    ASSERT_TRUE(result.is_ok());
+    ASSERT_EQ(result->shapes().len(), usize(1));
+    const auto &shape = result->shapes()[usize(0)];
+    EXPECT_EQ(shape.transform.a, 4.);
+    EXPECT_EQ(shape.transform.d, 2.);
+    EXPECT_EQ(shape.transform.e, 20.);
+    EXPECT_EQ(shape.transform.f, 10.);
+    ASSERT_TRUE(shape.user_viewport.is_some());
+    EXPECT_EQ(shape.user_viewport->width, 10.);
+    EXPECT_EQ(shape.user_viewport->height, 10.);
+    ASSERT_TRUE(shape.clip.is_some());
+    const auto &clip = result->clips()[*shape.clip];
+    EXPECT_EQ(clip.kind, ClipKind::Path);
+    EXPECT_EQ(clip.transform.a, 1.);
+    EXPECT_EQ(clip.transform.e, 20.);
+    EXPECT_EQ(clip.transform.f, 10.);
+    EXPECT_EQ(clip.path[usize(1)].end.x, 40.);
+}
+
+TEST(SvgReader, ClipRulesUnionBeforeIntersectionInReferencingCoordinates) {
+    auto result = svg(R"svg(
+        <svg viewBox="0 0 100 100">
+          <g transform="translate(10 20)" clip-path="url(#common)">
+            <rect width="20" height="10" clip-path="url(#box)" transform="rotate(90)"/>
+            <rect width="20" height="10"/>
+            <circle r="8"/>
+          </g>
+          <defs>
+            <path id="ring" d="M0 0H20V10H0Z M2 2H8V8H2Z" fill="none"/>
+            <clipPath id="common" transform="translate(2 3)" style="clip-path:url(#box); clip-rule:evenodd">
+              <use href="#ring"/>
+              <rect x="10" width="20" height="10" clip-rule="nonzero"/>
+            </clipPath>
+            <clipPath id="box" clipPathUnits="objectBoundingBox">
+              <rect x=".1" y=".1" width=".8" height=".8"/>
+            </clipPath>
+          </defs>
+        </svg>)svg"_str);
+    ASSERT_TRUE(result.is_ok());
+    auto shapes = result->shapes();
+    auto clips = result->clips();
+    ASSERT_EQ(shapes.len(), usize(3));
+    ASSERT_TRUE(shapes[usize(0)].clip.is_some());
+    ASSERT_TRUE(shapes[usize(1)].clip.is_some());
+    ASSERT_TRUE(shapes[usize(2)].clip.is_some());
+    EXPECT_EQ(*shapes[usize(1)].clip, *shapes[usize(2)].clip);
+    const auto &outer = clips[*shapes[usize(0)].clip];
+    EXPECT_EQ(outer.kind, ClipKind::Intersect);
+    EXPECT_EQ(outer.left, *shapes[usize(1)].clip);
+    const auto &rotated_box = clips[outer.right];
+    EXPECT_EQ(rotated_box.kind, ClipKind::Path);
+    EXPECT_EQ(rotated_box.transform.b, 20.);
+    EXPECT_EQ(rotated_box.transform.c, -10.);
+    EXPECT_EQ(rotated_box.transform.e, 10.);
+    EXPECT_EQ(rotated_box.transform.f, 20.);
+
+    const auto &nested = clips[outer.left];
+    EXPECT_EQ(nested.kind, ClipKind::Intersect);
+    const auto &contents = clips[nested.left];
+    EXPECT_EQ(contents.kind, ClipKind::Union);
+    EXPECT_EQ(clips[contents.left].rule, FillRule::EvenOdd);
+    EXPECT_EQ(clips[contents.right].rule, FillRule::NonZero);
+    EXPECT_EQ(clips[contents.left].transform.e, 12.);
+    EXPECT_EQ(clips[contents.left].transform.f, 23.);
+    EXPECT_EQ(clips[nested.right].transform.a, 30.);
+    EXPECT_EQ(clips[nested.right].transform.d, 10.);
+    EXPECT_EQ(clips[nested.right].transform.e, 12.);
+    EXPECT_EQ(clips[nested.right].transform.f, 23.);
+}
+
+TEST(SvgReader, ClipBoxBoundsUseGroupGeometryAndEmptyClipsRemainEmpty) {
+    auto result = svg(R"svg(
+        <svg>
+          <g clip-path="url(#box)">
+            <path d="M0 0Q100 100 0 200Z" transform="rotate(90)"/>
+            <rect x="40" y="30" width="20" height="10" visibility="hidden"/>
+          </g>
+          <g clip-path="url(#empty)"><rect width="4" height="4"/></g>
+          <rect width="4" height="4" clip-path="url(#hidden)"/>
+          <rect width="4" height="4" clip-path="url(#visible)"/>
+          <line x2="8" stroke="black" clip-path="url(#box)"/>
+          <defs>
+            <clipPath id="box" clipPathUnits="objectBoundingBox"><rect width="1" height="1"/></clipPath>
+            <clipPath id="empty"><circle r="10" display="none"/></clipPath>
+            <g visibility="hidden">
+              <clipPath id="hidden"><rect width="10" height="10"/></clipPath>
+              <clipPath id="visible"><rect width="10" height="10" visibility="visible"/></clipPath>
+            </g>
+          </defs>
+        </svg>)svg"_str);
+    ASSERT_TRUE(result.is_ok());
+    ASSERT_EQ(result->shapes().len(), usize(5));
+    const auto &shape = result->shapes()[usize(0)];
+    ASSERT_TRUE(shape.clip.is_some());
+    const auto &box = result->clips()[*shape.clip];
+    EXPECT_EQ(box.kind, ClipKind::Path);
+    EXPECT_EQ(box.transform.a, 260.);
+    EXPECT_EQ(box.transform.d, 50.);
+    EXPECT_EQ(box.transform.e, -200.);
+    EXPECT_EQ(box.transform.f, 0.);
+    ASSERT_TRUE(result->shapes()[usize(1)].clip.is_some());
+    EXPECT_EQ(result->clips()[*result->shapes()[usize(1)].clip].kind, ClipKind::Empty);
+    ASSERT_TRUE(result->shapes()[usize(2)].clip.is_some());
+    EXPECT_EQ(result->clips()[*result->shapes()[usize(2)].clip].kind, ClipKind::Empty);
+    ASSERT_TRUE(result->shapes()[usize(3)].clip.is_some());
+    EXPECT_EQ(result->clips()[*result->shapes()[usize(3)].clip].kind, ClipKind::Path);
+    EXPECT_TRUE(result->shapes()[usize(4)].clip.is_none());
+}
+
+TEST(SvgReader, RejectsDuplicateMissingExternalAndCyclicGeometryReferences) {
+    expect_error("<svg><defs><path id='x'/><clipPath id='x'/></defs></svg>"_str, ErrorCode::InvalidValue,
+                 "duplicate SVG id"_str);
+    expect_error("<svg><use href='#absent'/></svg>"_str, ErrorCode::InvalidValue, "use reference target"_str);
+    expect_error("<svg><use href='external.svg#id'/></svg>"_str, ErrorCode::Unsupported, "use href"_str);
+    expect_error("<svg><path clip-path='url(#absent)'/></svg>"_str, ErrorCode::InvalidValue,
+                 "clip-path reference target"_str);
+    expect_error("<svg><defs><g id='x'><use href='#x'/></g></defs></svg>"_str, ErrorCode::InvalidValue,
+                 "SVG reference cycle"_str);
+    expect_error("<svg><clipPath id='x' clip-path='url(#y)'/><clipPath id='y' clip-path='url(#x)'/></svg>"_str,
+                 ErrorCode::InvalidValue, "SVG reference cycle"_str);
+    expect_error("<svg><g id='group'/><clipPath><use href='#group'/></clipPath></svg>"_str, ErrorCode::Unsupported,
+                 "clipPath use reference"_str);
+}

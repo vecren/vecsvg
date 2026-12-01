@@ -12,5 +12,5 @@ auto parse_path(ref<str> text) -> Result<Vec<PathCommand>, ErrorCode>;
 auto parse_points(ref<str> text, bool close) -> Result<Vec<PathCommand>, ErrorCode>;
 auto rect_path(Rect rect, double rx, double ry) -> Vec<PathCommand>;
 auto ellipse_path(Point center, double rx, double ry) -> Vec<PathCommand>;
-auto path_bounds(slice<PathCommand> path) -> Result<Rect, ErrorCode>;
+auto path_bounds(slice<PathCommand> path, Transform transform = {}) -> Result<Rect, ErrorCode>;
 } // namespace vecsvg::detail

@@ -85,7 +85,8 @@ auto Viewport::mapping(Rect target) const -> Transform {
                              offset(y, target.height - view_box->height * scale) - view_box->y * scale};
 }
 
-auto Document::make(Viewport viewport, Vec<Shape> shapes, Vec<Gradient> gradients) -> Document {
-    return Document(rstd::sync::Arc<Data>::make(Data{rstd::move(viewport), rstd::move(shapes), rstd::move(gradients)}));
+auto Document::make(Viewport viewport, Vec<Shape> shapes, Vec<Gradient> gradients, Vec<ClipNode> clips) -> Document {
+    return Document(rstd::sync::Arc<Data>::make(
+        Data{rstd::move(viewport), rstd::move(shapes), rstd::move(gradients), rstd::move(clips)}));
 }
 }

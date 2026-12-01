@@ -58,6 +58,18 @@ struct Shape {
     FillRule fill_rule{FillRule::NonZero};
     Stroke stroke{};
     Rect bounds{};
+    Option<usize> clip;
+    Option<Size> user_viewport;
+};
+
+enum class ClipKind { Empty, Path, Union, Intersect };
+
+struct ClipNode {
+    ClipKind kind{ClipKind::Empty};
+    Vec<PathCommand> path;
+    Transform transform{};
+    FillRule rule{FillRule::NonZero};
+    usize left{}, right{};
 };
 
 enum class GradientKind { Linear, Radial };
@@ -122,13 +134,14 @@ class Document {
         Viewport viewport;
         Vec<Shape> shapes;
         Vec<Gradient> gradients;
+        Vec<ClipNode> clips;
     };
 
     rstd::sync::Arc<Data> data_;
     explicit Document(rstd::sync::Arc<Data> data) : data_(rstd::move(data)) {}
     friend auto read(slice<u8>) -> Result<Document, Error>;
 
-    static auto make(Viewport viewport, Vec<Shape> shapes, Vec<Gradient> gradients) -> Document;
+    static auto make(Viewport viewport, Vec<Shape> shapes, Vec<Gradient> gradients, Vec<ClipNode> clips) -> Document;
 
   public:
     Document(const Document &other) : data_(other.data_.clone()) {}
@@ -143,5 +156,6 @@ class Document {
     auto viewport() const -> const Viewport & { return data_->viewport; }
     auto shapes() const -> slice<Shape> { return data_->shapes.as_slice(); }
     auto gradients() const -> slice<Gradient> { return data_->gradients.as_slice(); }
+    auto clips() const -> slice<ClipNode> { return data_->clips.as_slice(); }
 };
 }
