@@ -2,6 +2,7 @@ export module vecsvg:reader;
 import :types;
 import :geometry;
 import :gradient;
+import :filter;
 import :content;
 import rstd;
 

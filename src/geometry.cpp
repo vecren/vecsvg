@@ -221,7 +221,7 @@ auto append_arc(Commands &path, Point from, Point to, Arc arc) -> Result<empty, 
         const auto point = index + 1 == step_count ? to : add(center, linear(end_unit));
         const auto first = add(from, linear({-start_unit.y * handle, start_unit.x * handle}));
         const auto second = subtract(point, linear({-end_unit.y * handle, end_unit.x * handle}));
-        (void)rstd_try(push(path, {PathVerb::Cubic, point, first, second}));
+        (void)rstd_try(push(path, {PathVerb::Cubic, point, first, second, index + 1 == step_count}));
         from = point;
         start = finish;
     }

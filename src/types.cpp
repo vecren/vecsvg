@@ -26,6 +26,12 @@ auto Viewport::user_size(Size target) const -> Size {
     return view_box ? Size{view_box->width, view_box->height} : target;
 }
 
+auto GradientLength::resolve_diagonal(Size viewport) const -> double {
+    constexpr double normalized = .7071067811865475244;
+    return percentage ? value * f64(viewport.width * normalized).hypot(f64(viewport.height * normalized)).to_primitive()
+                      : value;
+}
+
 auto Gradient::resolve(Rect object_bounds, Size view) const -> Option<GradientGeometry> {
     auto to_local = transform;
     if (units == GradientUnits::ObjectBoundingBox) {
@@ -85,8 +91,4 @@ auto Viewport::mapping(Rect target) const -> Transform {
                              offset(y, target.height - view_box->height * scale) - view_box->y * scale};
 }
 
-auto Document::make(Viewport viewport, Vec<Shape> shapes, Vec<Gradient> gradients, Vec<ClipNode> clips) -> Document {
-    return Document(rstd::sync::Arc<Data>::make(
-        Data{rstd::move(viewport), rstd::move(shapes), rstd::move(gradients), rstd::move(clips)}));
-}
 }

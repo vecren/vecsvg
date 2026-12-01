@@ -152,7 +152,7 @@ TEST(SvgReader, RejectsUnsupportedAndMalformedInput) {
     expect_error("<!DOCTYPE svg [<!ENTITY x 'small'>]><svg/>"_str, ErrorCode::Unsupported, "DOCTYPE"_str);
     expect_error("<svg><path fill='url(#paint)' d='M0 0H2V2Z'/></svg>"_str, ErrorCode::InvalidValue,
                  "gradient reference target"_str);
-    expect_error("<svg>\n<g opacity='.5'/></svg>"_str, ErrorCode::Unsupported, "opacity"_str);
+    expect_error("<svg>\n<g opacity='invalid'/></svg>"_str, ErrorCode::InvalidValue, "opacity"_str);
 }
 
 TEST(SvgReader, LinearGradientsResolveForwardReferencesAndTightBounds) {
@@ -419,4 +419,179 @@ TEST(SvgReader, RejectsDuplicateMissingExternalAndCyclicGeometryReferences) {
                  ErrorCode::InvalidValue, "SVG reference cycle"_str);
     expect_error("<svg><g id='group'/><clipPath><use href='#group'/></clipPath></svg>"_str, ErrorCode::Unsupported,
                  "clipPath use reference"_str);
+}
+
+TEST(SvgReader, IsolatesCompositingAndClipsAtTheReferencingScope) {
+    auto result = svg(R"svg(<svg width="100" height="50">
+        <defs><clipPath id="clip"><rect width="40" height="20"/></clipPath></defs>
+        <g opacity=".5" clip-path="url(#clip)">
+            <rect width="30" height="20"/>
+            <rect x="10" width="30" height="20" style="mix-blend-mode:multiply;opacity:25%"/>
+            <g isolation="isolate"><rect width="15" height="5"/></g>
+        </g>
+    </svg>)svg"_str);
+    ASSERT_TRUE(result.is_ok());
+    const auto draws = result->draws();
+    const auto layers = result->layers();
+    ASSERT_EQ(draws.len(), usize(9));
+    ASSERT_EQ(layers.len(), usize(3));
+    EXPECT_EQ(draws[usize(0)].kind, DrawKind::BeginLayer);
+    EXPECT_EQ(draws[usize(1)].kind, DrawKind::Shape);
+    EXPECT_EQ(draws[usize(2)].kind, DrawKind::BeginLayer);
+    EXPECT_EQ(draws[usize(4)].kind, DrawKind::EndLayer);
+    EXPECT_EQ(draws[usize(5)].kind, DrawKind::BeginLayer);
+    EXPECT_EQ(draws[usize(7)].kind, DrawKind::EndLayer);
+    EXPECT_EQ(draws[usize(8)].kind, DrawKind::EndLayer);
+    EXPECT_EQ(layers[usize(0)].opacity, .5);
+    EXPECT_EQ(layers[usize(1)].opacity, .25);
+    EXPECT_EQ(layers[usize(1)].blend, BlendMode::Multiply);
+    ASSERT_TRUE(layers[usize()].clip);
+    EXPECT_FALSE(layers[usize(1)].clip);
+    EXPECT_EQ(result->clips()[*layers[usize()].clip].kind, ClipKind::Path);
+}
+
+TEST(SvgReader, StrokePropertiesAndPaintOrderUseSVGInheritance) {
+    auto result = svg(R"svg(<svg viewBox="0 0 20 40">
+        <g stroke="red" stroke-dasharray="2,10% 3px" stroke-dashoffset="-5%" vector-effect="non-scaling-stroke"
+           paint-order="markers stroke">
+            <path d="M0 0H10V10Z" pathLength="0" vector-effect="non-scaling-stroke"/>
+            <rect width="10" height="10" style="stroke-dasharray:none;paint-order:normal"/>
+        </g>
+    </svg>)svg"_str);
+    ASSERT_TRUE(result.is_ok());
+    ASSERT_EQ(result->shapes().len(), usize(2));
+    ASSERT_EQ(result->draws().len(), usize(3));
+    const auto &path = result->shapes()[usize()];
+    const auto &rect = result->shapes()[usize(1)];
+    ASSERT_TRUE(path.path_length);
+    EXPECT_EQ(*path.path_length, 0.);
+    ASSERT_TRUE(path.stroke.dash);
+    const auto &dash = result->dashes()[*path.stroke.dash].intervals;
+    ASSERT_EQ(dash.len(), usize(3));
+    EXPECT_EQ(dash[usize()].value, 2.);
+    EXPECT_TRUE(dash[usize(1)].percentage);
+    EXPECT_NEAR(dash[usize(1)].resolve_diagonal({20, 40}), 3.16227766, 1e-6);
+    EXPECT_EQ(dash[usize(2)].value, 3.);
+    EXPECT_EQ(path.stroke.dash_offset.value, -.05);
+    EXPECT_TRUE(path.stroke.dash_offset.percentage);
+    EXPECT_TRUE(path.stroke.non_scaling);
+    EXPECT_FALSE(rect.stroke.non_scaling);
+    EXPECT_FALSE(rect.stroke.dash);
+    EXPECT_EQ(result->draws()[usize()].kind, DrawKind::Stroke);
+    EXPECT_EQ(result->draws()[usize(1)].kind, DrawKind::Fill);
+    EXPECT_EQ(result->draws()[usize(2)].kind, DrawKind::Shape);
+    expect_error("<svg><line stroke-dasharray='3 -2'/></svg>"_str, ErrorCode::InvalidValue, "stroke-dasharray"_str);
+    expect_error("<svg><line pathLength='-1'/></svg>"_str, ErrorCode::InvalidValue, "pathLength"_str);
+}
+
+TEST(SvgReader, MarkersUseAuthoredVerticesAndPaintOrder) {
+    auto result = svg(R"svg(<svg>
+        <defs><marker id="arrow" markerWidth="3" markerHeight="3" refX="1" refY="2"
+                      orient="auto-start-reverse">
+            <path d="M0 0L3 1.5 0 3Z" fill="context-stroke" fill-opacity=".4"/>
+        </marker></defs>
+        <path d="M2 0A2 2 0 012 4L2 8" stroke="red" stroke-width="2" stroke-opacity=".5" paint-order="markers stroke"
+              marker="url(#arrow)"/>
+    </svg>)svg"_str);
+    ASSERT_TRUE(result.is_ok());
+    ASSERT_EQ(result->shapes().len(), usize(4));
+    ASSERT_EQ(result->draws().len(), usize(11));
+    EXPECT_EQ(result->draws()[usize(0)].kind, DrawKind::BeginLayer);
+    EXPECT_EQ(result->draws()[usize(9)].kind, DrawKind::Stroke);
+    EXPECT_EQ(result->draws()[usize(10)].kind, DrawKind::Fill);
+    EXPECT_EQ(result->shapes()[usize(1)].fill.kind, PaintKind::Color);
+    EXPECT_NEAR(result->shapes()[usize(1)].fill.color.r, 1., 1e-9);
+    EXPECT_EQ(result->shapes()[usize(1)].fill.opacity, .4);
+    const auto start = result->shapes()[usize(1)].transform;
+    const auto mid = result->shapes()[usize(2)].transform;
+    const auto end = result->shapes()[usize(3)].transform;
+    EXPECT_NEAR(start.a, -2., 1e-9);
+    EXPECT_NEAR(start.e, 4., 1e-9);
+    EXPECT_NEAR(start.f, 4., 1e-9);
+    EXPECT_NEAR(mid.a, -1.41421356, 1e-8);
+    EXPECT_NEAR(mid.a + 2 * mid.c + mid.e, 2., 1e-9);
+    EXPECT_NEAR(mid.b + 2 * mid.d + mid.f, 4., 1e-9);
+    EXPECT_NEAR(end.e, 6., 1e-9);
+    EXPECT_NEAR(end.f, 6., 1e-9);
+}
+
+TEST(SvgReader, ResolvesMaskAndPatternContentInTheirOwnCoordinates) {
+    auto result = svg(R"svg(<svg viewBox="0 0 100 100">
+        <defs>
+            <pattern id="tile" href="#base" x=".25" y=".125" patternTransform="translate(.05 .075)"/>
+            <pattern id="base" width=".5" height=".25" viewBox="0 0 10 5">
+                <rect width="5" height="5"/>
+            </pattern>
+            <mask id="clip" mask-type="alpha" maskContentUnits="objectBoundingBox">
+                <rect width=".8" height="1" fill-opacity=".5"/>
+            </mask>
+        </defs>
+        <rect x="10" y="20" width="40" height="20" fill="url(#tile)" mask="url(#clip)"/>
+    </svg>)svg"_str);
+    ASSERT_TRUE(result.is_ok());
+    ASSERT_EQ(result->patterns().len(), usize(1));
+    const auto &tile = result->patterns()[usize()];
+    EXPECT_EQ(tile.size.width, .5);
+    EXPECT_EQ(tile.size.height, .25);
+    EXPECT_NEAR(tile.transform.e, 22., 1e-9);
+    EXPECT_NEAR(tile.transform.f, 24., 1e-9);
+    ASSERT_TRUE(tile.user_viewport);
+    EXPECT_EQ(tile.user_viewport->width, 10.);
+    ASSERT_EQ(tile.draws.len(), usize(1));
+    const auto &tile_shape = result->shapes()[tile.draws[usize()].index];
+    EXPECT_NEAR(tile_shape.transform.a, .05, 1e-9);
+
+    const auto draws = result->draws();
+    ASSERT_EQ(draws.len(), usize(7));
+    const auto &source = result->shapes()[draws[usize(1)].index];
+    EXPECT_EQ(source.fill.kind, PaintKind::Pattern);
+    EXPECT_EQ(source.fill.pattern, usize());
+    EXPECT_EQ(draws[usize(2)].kind, DrawKind::BeginMask);
+    EXPECT_EQ(result->layers()[draws[usize(2)].index].mask, MaskMode::Alpha);
+    const auto &mask = result->shapes()[draws[usize(4)].index];
+    EXPECT_EQ(mask.transform.a, 40.);
+    EXPECT_EQ(mask.transform.e, 10.);
+    EXPECT_EQ(mask.transform.f, 20.);
+    EXPECT_EQ(mask.fill.opacity, .5);
+    expect_error("<svg><pattern id='p' href='#p'/></svg>"_str, ErrorCode::InvalidValue, "SVG reference cycle"_str);
+    expect_error("<svg><mask id='m'><rect mask='url(#m)'/></mask></svg>"_str, ErrorCode::InvalidValue,
+                 "SVG reference cycle"_str);
+}
+
+TEST(SvgReader, ResolvesFilterInputsAndPrimitiveUnits) {
+    auto result = svg(R"svg(<svg viewBox="0 0 100 100">
+        <defs>
+            <filter id="f" filterUnits="userSpaceOnUse" x="-4" y="-8" width="108" height="116"
+                    primitiveUnits="objectBoundingBox" color-interpolation-filters="sRGB">
+                <feOffset in="SourceAlpha" dx=".5" dy=".25" result="shadow"/>
+                <feGaussianBlur stdDeviation=".1 .2" result="soft"/>
+                <feFlood flood-color="red" flood-opacity=".5"/>
+                <feComposite in2="soft" operator="in" result="colored"/>
+                <feMerge><feMergeNode in="colored"/><feMergeNode in="SourceGraphic"/></feMerge>
+            </filter>
+        </defs>
+        <rect width="40" height="20" filter="url(#f)"/>
+    </svg>)svg"_str);
+    ASSERT_TRUE(result.is_ok());
+    const auto &layer = result->layers()[usize()];
+    ASSERT_TRUE(layer.region);
+    EXPECT_EQ(layer.region->x, -4.);
+    EXPECT_EQ(layer.region->height, 116.);
+    ASSERT_TRUE(layer.filter);
+    const auto &filter = result->filters()[*layer.filter];
+    const auto &steps = filter.steps;
+    ASSERT_EQ(steps.len(), usize(6));
+    EXPECT_EQ(filter.interpolation, GradientInterpolation::Srgb);
+    EXPECT_EQ(steps[usize()].input, usize(1));
+    EXPECT_EQ(steps[usize()].x, 20.);
+    EXPECT_EQ(steps[usize()].y, 5.);
+    EXPECT_EQ(steps[usize(1)].input, usize(2));
+    EXPECT_NEAR(steps[usize(1)].x, 4., 1e-9);
+    EXPECT_NEAR(steps[usize(1)].y, 4., 1e-9);
+    EXPECT_EQ(steps[usize(2)].color.a, .5);
+    EXPECT_EQ(steps[usize(3)].composite, CompositeMode::In);
+    EXPECT_EQ(steps[usize(3)].input2, usize(3));
+    EXPECT_EQ(steps[usize(4)].input, usize(0));
+    EXPECT_EQ(steps[usize(4)].input2, usize(5));
+    EXPECT_EQ(steps[usize(5)].input, usize(6));
 }

@@ -11,6 +11,7 @@ import :reader;
 import :content;
 import :geometry;
 import :gradient;
+import :filter;
 import licolor;
 import rstd;
 
@@ -33,13 +34,39 @@ constexpr usize max_attributes{128};
 constexpr usize max_commands{65536};
 
 constexpr ref<str> property_names[]{
-    "fill"_str,           "fill-opacity"_str,    "fill-rule"_str,
-    "stroke"_str,         "stroke-opacity"_str,  "stroke-width"_str,
-    "stroke-linecap"_str, "stroke-linejoin"_str, "stroke-miterlimit"_str,
-    "color"_str,          "transform"_str,       "display"_str,
-    "visibility"_str,     "opacity"_str,         "color-interpolation"_str,
-    "stop-color"_str,     "stop-opacity"_str,    "clip-rule"_str,
+    "fill"_str,
+    "fill-opacity"_str,
+    "fill-rule"_str,
+    "stroke"_str,
+    "stroke-opacity"_str,
+    "stroke-width"_str,
+    "stroke-linecap"_str,
+    "stroke-linejoin"_str,
+    "stroke-miterlimit"_str,
+    "color"_str,
+    "transform"_str,
+    "display"_str,
+    "visibility"_str,
+    "opacity"_str,
+    "color-interpolation"_str,
+    "stop-color"_str,
+    "stop-opacity"_str,
+    "clip-rule"_str,
     "clip-path"_str,
+    "stroke-dasharray"_str,
+    "stroke-dashoffset"_str,
+    "vector-effect"_str,
+    "paint-order"_str,
+    "mix-blend-mode"_str,
+    "isolation"_str,
+    "mask"_str,
+    "mask-type"_str,
+    "filter"_str,
+    "color-interpolation-filters"_str,
+    "marker"_str,
+    "marker-start"_str,
+    "marker-mid"_str,
+    "marker-end"_str,
 };
 static_assert(sizeof(property_names) / sizeof(property_names[0]) == unsigned(Property::Count));
 
@@ -52,11 +79,22 @@ struct Scope {
     Style style;
     Option<usize> node, gradient;
     bool skipped{};
+    bool filter_primitive{};
 };
 
 struct Declarations {
     Option<ref<str>> values[unsigned(Property::Count)];
     auto operator[](Property property) -> Option<ref<str>> & { return values[unsigned(property)]; }
+
+    void set(Property property, ref<str> value) {
+        if (property == Property::Marker) {
+            (*this)[Property::MarkerStart] = Some(value);
+            (*this)[Property::MarkerMid] = Some(value);
+            (*this)[Property::MarkerEnd] = Some(value);
+        } else {
+            (*this)[property] = Some(value);
+        }
+    }
 };
 
 auto xml_text(const char *text) -> ref<str> { return rstd::ffi::CStr::from_ptr(text).to_str().unwrap(); }
@@ -94,6 +132,14 @@ auto element_kind(ref<str> name) -> Option<Element> {
         return Some(Element::Symbol);
     if (name == "clipPath"_str)
         return Some(Element::ClipPath);
+    if (name == "mask"_str)
+        return Some(Element::Mask);
+    if (name == "pattern"_str)
+        return Some(Element::Pattern);
+    if (name == "marker"_str)
+        return Some(Element::Marker);
+    if (name == "filter"_str)
+        return Some(Element::Filter);
     if (name == "linearGradient"_str)
         return Some(Element::LinearGradient);
     if (name == "radialGradient"_str)
@@ -139,6 +185,8 @@ auto ignored_attribute(ref<str> name) -> bool {
 }
 
 auto geometry_attribute(Element element, ref<str> name) -> bool {
+    if (is_basic_shape(element) && name == "pathLength"_str)
+        return true;
     if (is_gradient(element) && (name == "gradientUnits"_str || name == "gradientTransform"_str ||
                                  name == "spreadMethod"_str || name == "href"_str || name == xlink_href))
         return true;
@@ -154,6 +202,21 @@ auto geometry_attribute(Element element, ref<str> name) -> bool {
                name == "height"_str;
     case Element::ClipPath:
         return name == "clipPathUnits"_str;
+    case Element::Mask:
+    case Element::Pattern:
+    case Element::Filter:
+        if (name == "x"_str || name == "y"_str || name == "width"_str || name == "height"_str)
+            return true;
+        if (element == Element::Mask)
+            return name == "maskUnits"_str || name == "maskContentUnits"_str;
+        if (element == Element::Filter)
+            return name == "filterUnits"_str || name == "primitiveUnits"_str;
+        return name == "patternUnits"_str || name == "patternContentUnits"_str || name == "patternTransform"_str ||
+               name == "viewBox"_str || name == "preserveAspectRatio"_str || name == "href"_str || name == xlink_href;
+    case Element::Marker:
+        return name == "markerUnits"_str || name == "markerWidth"_str || name == "markerHeight"_str ||
+               name == "refX"_str || name == "refY"_str || name == "orient"_str || name == "viewBox"_str ||
+               name == "preserveAspectRatio"_str;
     case Element::Path:
         return name == "d"_str;
     case Element::Rect:
@@ -200,7 +263,7 @@ auto style_declarations(ref<str> css, Declarations &declarations) -> Result<empt
         auto property = property_kind(key, true);
         if (property.is_none())
             return Err(Problem{ErrorCode::Unsupported, key});
-        declarations[*property] = Some(value.trim_ascii());
+        declarations.set(*property, value.trim_ascii());
     }
     return Ok(empty{});
 }
@@ -224,7 +287,7 @@ struct Attributes {
                 return Err(Problem{ErrorCode::Limit, "attributes"_str});
             auto name = xml_text(attr[0]);
             if (auto property = property_kind(name, false))
-                result[*property] = Some(xml_text(attr[1]).trim_ascii());
+                result.set(*property, xml_text(attr[1]).trim_ascii());
             else if (name == "style"_str)
                 style = Some(xml_text(attr[1]));
             else if (!geometry_attribute(element, name) && !ignored_attribute(name))
@@ -324,11 +387,23 @@ auto url_reference(ref<str> value) -> Result<ref<str>, ErrorCode> {
     return fragment(url);
 }
 
-auto paint(ref<str> value, GradientTable &gradients, SourcePosition position) -> Result<Paint, ErrorCode> {
+auto pending_reference(Vec<PendingReference> &refs, ref<str> id, SourcePosition position) -> Result<usize, ErrorCode> {
+    const auto index = refs.len();
+    if (index == max_elements * usize(4))
+        return Err(ErrorCode::Limit);
+    refs.push({String::make(id), position});
+    return Ok(usize(index));
+}
+
+auto paint(ref<str> value, Vec<PendingReference> &paints, SourcePosition position) -> Result<Paint, ErrorCode> {
+    if (ascii_equal(value, "context-fill"_str))
+        return Ok(Paint{PaintKind::ContextFill});
+    if (ascii_equal(value, "context-stroke"_str))
+        return Ok(Paint{PaintKind::ContextStroke});
     if (!url_prefix(value))
         return color_paint(value);
     return Ok(Paint{.kind = PaintKind::Gradient,
-                    .gradient = rstd_try(gradients.reference(rstd_try(url_reference(value)), position))});
+                    .gradient = rstd_try(pending_reference(paints, rstd_try(url_reference(value)), position))});
 }
 
 auto inherited_property(Property property) -> bool {
@@ -339,6 +414,12 @@ auto inherited_property(Property property) -> bool {
     case Property::StopColor:
     case Property::StopOpacity:
     case Property::ClipPath:
+    case Property::VectorEffect:
+    case Property::MixBlendMode:
+    case Property::Isolation:
+    case Property::Mask:
+    case Property::MaskType:
+    case Property::Filter:
         return false;
     default:
         return true;
@@ -346,7 +427,7 @@ auto inherited_property(Property property) -> bool {
 }
 
 auto apply_property(Style &style, Transform &transform, bool &display, Property property, ref<str> value,
-                    GradientTable &gradients, SourcePosition position) -> Result<empty, ErrorCode> {
+                    Vec<PendingReference> &paints, SourcePosition position) -> Result<empty, ErrorCode> {
     const auto initial = ascii_equal(value, "initial"_str);
     const auto unset = ascii_equal(value, "unset"_str);
     const auto inherit = ascii_equal(value, "inherit"_str);
@@ -355,7 +436,7 @@ auto apply_property(Style &style, Transform &transform, bool &display, Property 
     case Property::Stroke: {
         auto &target = property == Property::Fill ? style.fill : style.stroke.paint;
         auto color = initial ? (property == Property::Fill ? Paint{} : Paint{PaintKind::None})
-                             : rstd_try(paint(value, gradients, position));
+                             : rstd_try(paint(value, paints, position));
         color.opacity = target.opacity;
         target = color;
         break;
@@ -438,10 +519,6 @@ auto apply_property(Style &style, Transform &transform, bool &display, Property 
         else
             return Err(ErrorCode::InvalidValue);
         break;
-    case Property::Opacity:
-        if (inherit || (!initial && !unset && rstd_try(opacity(value)) != 1))
-            return Err(ErrorCode::Unsupported);
-        break;
     case Property::ColorInterpolation:
         if (initial || ascii_equal(value, "auto"_str) || ascii_equal(value, "sRGB"_str))
             style.interpolation = GradientInterpolation::Srgb;
@@ -453,6 +530,21 @@ auto apply_property(Style &style, Transform &transform, bool &display, Property 
     case Property::StopColor:
     case Property::StopOpacity:
     case Property::ClipPath:
+    case Property::Opacity:
+    case Property::StrokeDasharray:
+    case Property::StrokeDashoffset:
+    case Property::VectorEffect:
+    case Property::PaintOrder:
+    case Property::MixBlendMode:
+    case Property::Isolation:
+    case Property::Mask:
+    case Property::MaskType:
+    case Property::Filter:
+    case Property::FilterInterpolation:
+    case Property::Marker:
+    case Property::MarkerStart:
+    case Property::MarkerMid:
+    case Property::MarkerEnd:
         return Err(ErrorCode::Unsupported);
     case Property::Count:
         break;
@@ -467,6 +559,96 @@ auto gradient_length(ref<str> value) -> Result<GradientLength, ErrorCode> {
         return Ok(GradientLength{rstd_try(detail::parse_number(*percent)) / 100, true});
     }
     return Ok(GradientLength{rstd_try(absolute_length(value))});
+}
+
+auto dash_array(ref<str> input) -> Result<Dash, ErrorCode> {
+    Dash dash;
+    while (!(input = input.trim_ascii()).is_empty()) {
+        usize count;
+        for (; count < input.len(); ++count) {
+            const auto ch = input[count].to_primitive();
+            if (ch == ',' || ch == ' ' || ch == '\r' || ch == '\n' || ch == '\t')
+                break;
+        }
+        if (count == usize())
+            return Err(ErrorCode::InvalidValue);
+        auto [number, rest] = input.split_at(count);
+        auto length = rstd_try(gradient_length(number));
+        if (length.value < 0)
+            return Err(ErrorCode::InvalidValue);
+        if (dash.intervals.len() == usize(128))
+            return Err(ErrorCode::Limit);
+        dash.intervals.push(rstd::move(length));
+        input = rest.trim_ascii();
+        if (auto comma = input.strip_prefix(","_str)) {
+            input = comma->trim_ascii();
+            if (input.is_empty())
+                return Err(ErrorCode::InvalidValue);
+        }
+    }
+    if (dash.intervals.is_empty())
+        return Err(ErrorCode::InvalidValue);
+    return Ok(rstd::move(dash));
+}
+
+auto paint_order(ref<str> value) -> Result<PaintOrder, ErrorCode> {
+    PaintOrder ordered;
+    if (ascii_equal(value, "normal"_str))
+        return Ok(ordered);
+    bool seen[3]{};
+    unsigned index{};
+    while (!(value = value.trim_ascii()).is_empty()) {
+        usize count;
+        for (; count < value.len(); ++count) {
+            const auto ch = value[count].to_primitive();
+            if (ch == ' ' || ch == '\r' || ch == '\n' || ch == '\t')
+                break;
+        }
+        auto [word, rest] = value.split_at(count);
+        const auto phase = ascii_equal(word, "fill"_str)      ? PaintPhase::Fill
+                           : ascii_equal(word, "stroke"_str)  ? PaintPhase::Stroke
+                           : ascii_equal(word, "markers"_str) ? PaintPhase::Markers
+                                                              : PaintPhase(3);
+        if (unsigned(phase) >= 3 || seen[unsigned(phase)])
+            return Err(ErrorCode::InvalidValue);
+        ordered.phases[index++] = phase;
+        seen[unsigned(phase)] = true;
+        value = rest;
+    }
+    if (index == 0)
+        return Err(ErrorCode::InvalidValue);
+    for (unsigned i = 0; i < 3; ++i)
+        if (!seen[i])
+            ordered.phases[index++] = PaintPhase(i);
+    return Ok(ordered);
+}
+
+auto effect_units(const Attributes &attributes, ref<str> name) -> Result<Option<bool>, Problem> {
+    if (auto mode = attributes.find(name)) {
+        if (*mode == "objectBoundingBox"_str)
+            return Ok(Some(bool(true)));
+        if (*mode == "userSpaceOnUse"_str)
+            return Ok(Some(bool(false)));
+        return Err(Problem{ErrorCode::InvalidValue, name});
+    }
+    return Ok(Option<bool>{});
+}
+
+auto effect_box(const Attributes &attributes, ref<str> units, ref<str> content_units) -> Result<EffectRect, Problem> {
+    auto length = [&](ref<str> name) -> Result<Option<GradientLength>, Problem> {
+        if (auto value = attributes.find(name))
+            return Ok(Some(rstd_try(gradient_length(*value), Err(Problem{_e, name}))));
+        return Ok(Option<GradientLength>{});
+    };
+    EffectRect box{rstd_try(length("x"_str)),
+                   rstd_try(length("y"_str)),
+                   rstd_try(length("width"_str)),
+                   rstd_try(length("height"_str)),
+                   rstd_try(effect_units(attributes, units)),
+                   rstd_try(effect_units(attributes, content_units))};
+    if ((box.width && box.width->value < 0) || (box.height && box.height->value < 0))
+        return Err(Problem{ErrorCode::InvalidValue, "effect dimensions"_str});
+    return Ok(box);
 }
 
 auto gradient_definition(Element element, const Attributes &attributes, const Style &style,
@@ -598,7 +780,7 @@ auto preserve_aspect_ratio(Viewport &viewport, ref<str> text) -> bool {
     return true;
 }
 
-auto root_viewport(const Attributes &attributes) -> Result<Viewport, Problem> {
+auto root_viewport(const Attributes &attributes, bool dimensions = true) -> Result<Viewport, Problem> {
     const auto dimension = [&](ref<str> name) -> Result<Option<double>, Problem> {
         if (auto value = attributes.find(name)) {
             if (auto percent = value->strip_suffix("%"_str)) {
@@ -613,8 +795,10 @@ auto root_viewport(const Attributes &attributes) -> Result<Viewport, Problem> {
         return attributes.length(name, true);
     };
     Viewport result;
-    result.width = rstd_try(dimension("width"_str));
-    result.height = rstd_try(dimension("height"_str));
+    if (dimensions) {
+        result.width = rstd_try(dimension("width"_str));
+        result.height = rstd_try(dimension("height"_str));
+    }
     if (result.width.unwrap_or(0) < 0 || result.height.unwrap_or(0) < 0)
         return Err(Problem{ErrorCode::InvalidValue, "viewport size"_str});
     if (auto view_box = attributes.find("viewBox"_str)) {
@@ -693,6 +877,10 @@ struct Reader {
     Vec<SourceNode> nodes;
     ElementIds ids{ElementIds::make()};
     GradientTable gradients;
+    Vec<PendingReference> paint_refs, marker_refs;
+    Vec<Dash> dashes;
+    Vec<FilterGraph> filters;
+    Option<FilterBuilder> filter_builder;
     Viewport viewport;
     Option<Error> failure;
     usize elements{}, commands{};
@@ -724,6 +912,163 @@ struct Reader {
         return Ok(usize(index));
     }
 
+    auto start_primitive(ref<str> name, const Attributes &attributes) -> Result<empty, Problem> {
+        if (name.is_empty())
+            return Err(Problem{ErrorCode::Unsupported, "filter primitive namespace"_str});
+        Vec<FilterAttribute> values;
+        for (auto attr = attributes.pairs; attr[0]; attr += 2) {
+            if (values.len() == max_attributes)
+                return Err(Problem{ErrorCode::Limit, "attributes"_str});
+            auto key = xml_text(attr[0]);
+            if (!ignored_attribute(key))
+                values.push({key, xml_text(attr[1]).trim_ascii()});
+        }
+        (void)rstd_try(filter_builder->start(name, values.as_slice()), Err(Problem{_e.code, _e.detail}));
+        scopes.push(Scope{.filter_primitive = true});
+        return Ok(empty{});
+    }
+
+    auto effect_property(SourceNode &node, Property property, ref<str> value) -> Result<empty, ErrorCode> {
+        const auto reset = ascii_equal(value, "initial"_str) || ascii_equal(value, "unset"_str);
+        const auto none = ascii_equal(value, "none"_str);
+        if (ascii_equal(value, "inherit"_str))
+            return Err(ErrorCode::Unsupported);
+        switch (property) {
+        case Property::Opacity:
+            node.opacity = reset ? 1 : rstd_try(opacity(value));
+            return Ok(empty{});
+        case Property::MixBlendMode:
+            node.blend = reset ? BlendMode::Normal : rstd_try(parse_blend(value));
+            return Ok(empty{});
+        case Property::Isolation:
+            if (!reset && value != "auto"_str && value != "isolate"_str)
+                return Err(ErrorCode::InvalidValue);
+            node.isolate = value == "isolate"_str;
+            return Ok(empty{});
+        case Property::MaskType:
+            if (node.element != Element::Mask)
+                return Err(ErrorCode::Unsupported);
+            if (!reset && value != "alpha"_str && value != "luminance"_str)
+                return Err(ErrorCode::InvalidValue);
+            node.mask_mode = value == "alpha"_str ? MaskMode::Alpha : MaskMode::Luminance;
+            return Ok(empty{});
+        case Property::FilterInterpolation:
+            if (reset || value == "auto"_str || value == "linearRGB"_str)
+                node.style.values.filter_interpolation = GradientInterpolation::LinearRgb;
+            else if (value == "sRGB"_str)
+                node.style.values.filter_interpolation = GradientInterpolation::Srgb;
+            else
+                return Err(ErrorCode::InvalidValue);
+            return Ok(empty{});
+        case Property::ClipPath:
+        case Property::Mask:
+        case Property::Filter: {
+            if (reset || none)
+                return Ok(empty{});
+            auto id = String::make(rstd_try(url_reference(value)));
+            auto &target = property == Property::ClipPath ? node.clip
+                           : property == Property::Mask   ? node.mask
+                                                          : node.filter;
+            target = Some(rstd::move(id));
+            return Ok(empty{});
+        }
+        case Property::StrokeDasharray:
+            if (!reset && !none) {
+                auto dash = rstd_try(dash_array(value));
+                node.style.values.stroke.dash = Some(usize(dashes.len()));
+                dashes.push(rstd::move(dash));
+            }
+            return Ok(empty{});
+        case Property::StrokeDashoffset:
+            node.style.values.stroke.dash_offset = reset ? GradientLength{} : rstd_try(gradient_length(value));
+            return Ok(empty{});
+        case Property::VectorEffect:
+            if (!reset && !none && value != "non-scaling-stroke"_str)
+                return Err(ErrorCode::Unsupported);
+            node.style.values.stroke.non_scaling = value == "non-scaling-stroke"_str;
+            return Ok(empty{});
+        case Property::PaintOrder:
+            node.style.values.order = reset ? PaintOrder{} : rstd_try(paint_order(value));
+            return Ok(empty{});
+        case Property::MarkerStart:
+        case Property::MarkerMid:
+        case Property::MarkerEnd: {
+            const auto index = unsigned(property) - unsigned(Property::MarkerStart);
+            if (!reset && !none) {
+                const auto id = rstd_try(url_reference(value));
+                node.style.values.markers[index] = Some(rstd_try(pending_reference(marker_refs, id, position())));
+            }
+            return Ok(empty{});
+        }
+        default:
+            return Err(ErrorCode::Unsupported);
+        }
+    }
+
+    auto read_marker(SourceNode &node, const Attributes &attributes) -> Result<empty, Problem> {
+        node.viewport = rstd_try(root_viewport(attributes));
+        const auto width = rstd_try(attributes.length("markerWidth"_str));
+        const auto height = rstd_try(attributes.length("markerHeight"_str));
+        node.viewport.width = Some(width ? *width : 3.);
+        node.viewport.height = Some(height ? *height : 3.);
+        if (*node.viewport.width < 0 || *node.viewport.height < 0)
+            return Err(Problem{ErrorCode::InvalidValue, "marker size"_str});
+        node.marker.ref_x = rstd_try(attributes.length("refX"_str)).unwrap_or(0);
+        node.marker.ref_y = rstd_try(attributes.length("refY"_str)).unwrap_or(0);
+        if (auto units = attributes.find("markerUnits"_str)) {
+            if (*units != "strokeWidth"_str && *units != "userSpaceOnUse"_str)
+                return Err(Problem{ErrorCode::InvalidValue, "markerUnits"_str});
+            node.marker.stroke_units = *units == "strokeWidth"_str;
+        }
+        if (auto orient = attributes.find("orient"_str)) {
+            if (*orient == "auto"_str) {
+                node.marker.orient = MarkerDefinition::Orient::Auto;
+            } else if (*orient == "auto-start-reverse"_str) {
+                node.marker.orient = MarkerDefinition::Orient::AutoStartReverse;
+            } else {
+                constexpr double pi = 3.14159265358979323846;
+                auto angle = *orient;
+                double scale = pi / 180;
+                if (auto radians = angle.strip_suffix("rad"_str)) {
+                    angle = *radians;
+                    scale = 1;
+                } else if (auto degrees = angle.strip_suffix("deg"_str)) {
+                    angle = *degrees;
+                } else if (auto turns = angle.strip_suffix("turn"_str)) {
+                    angle = *turns;
+                    scale = 2 * pi;
+                }
+                node.marker.angle = rstd_try(detail::parse_number(angle), Err(Problem{_e, "orient"_str})) * scale;
+                if (!f64(node.marker.angle).is_finite())
+                    return Err(Problem{ErrorCode::InvalidValue, "orient"_str});
+            }
+        }
+        return Ok(empty{});
+    }
+
+    auto read_effect(SourceNode &node, const Attributes &attributes) -> Result<empty, Problem> {
+        if (node.element == Element::Mask) {
+            node.effect = rstd_try(effect_box(attributes, "maskUnits"_str, "maskContentUnits"_str));
+        } else if (node.element == Element::Filter) {
+            node.effect = rstd_try(effect_box(attributes, "filterUnits"_str, "primitiveUnits"_str));
+            node.filter_definition = Some(usize(filters.len()));
+        } else {
+            node.effect = rstd_try(effect_box(attributes, "patternUnits"_str, "patternContentUnits"_str));
+            node.viewport = rstd_try(root_viewport(attributes, false));
+            node.pattern_alignment = attributes.find("preserveAspectRatio"_str).is_some();
+            if (auto value = attributes.find("patternTransform"_str)) {
+                node.transform = rstd_try(detail::parse_transform(*value), Err(Problem{_e, "patternTransform"_str}));
+                node.pattern_transform = true;
+            }
+            auto href = attributes.find("href"_str);
+            if (!href)
+                href = attributes.find(xlink_href);
+            if (href && !href->is_empty())
+                node.href = Some(String::make(rstd_try(fragment(*href), Err(Problem{_e, "pattern href"_str}))));
+        }
+        return Ok(empty{});
+    }
+
     auto start(ref<str> raw_name, const Attributes &attributes) -> Result<empty, Problem> {
         if (scopes.len() >= max_depth)
             return Err(Problem{ErrorCode::Limit, "element depth"_str});
@@ -739,15 +1084,17 @@ struct Reader {
         const bool root = scopes.is_empty();
         if (root && (!element || *element != Element::Svg))
             return Err(Problem{ErrorCode::InvalidValue, "root svg element"_str});
-        if (!element || (!root && *element == Element::Svg))
-            return Err(Problem{ErrorCode::Unsupported, name.unwrap_or(raw_name)});
-        if (*element == Element::Metadata) {
+        if (element && *element == Element::Metadata) {
             // Metadata is unavailable as a graphics target, but its ID still belongs to this document.
             if (auto id = attributes.find("id"_str); id && !id->is_empty())
                 (void)rstd_try(add({.element = *element, .position = position()}, attributes, parent.node));
             scopes.push(Scope{.skipped = true});
             return Ok(empty{});
         }
+        if (filter_builder)
+            return start_primitive(name.unwrap_or(ref<str>{}), attributes);
+        if (!element || (!root && *element == Element::Svg))
+            return Err(Problem{ErrorCode::Unsupported, name.unwrap_or(raw_name)});
 
         auto declarations = rstd_try(attributes.declarations(*element));
         if (*element == Element::Stop) {
@@ -774,26 +1121,24 @@ struct Reader {
         SourceNode node{.element = *element,
                         .position = position(),
                         .inherited_clip_rule = parent.style.clip_rule,
-                        .inherited_visibility = parent.style.visible};
+                        .inherited_visibility = parent.style.visible,
+                        .inherited_style = parent.style};
         for (unsigned i = 0; i < unsigned(Property::Count); ++i) {
             const auto property = Property(i);
             auto value = declarations[property];
             if (!value)
                 continue;
-            if (property == Property::ClipPath) {
-                if (!ascii_equal(*value, "none"_str) && !ascii_equal(*value, "initial"_str) &&
-                    !ascii_equal(*value, "unset"_str))
-                    node.clip = Some(String::make(rstd_try(url_reference(*value), Err(Problem{_e, "clip-path"_str}))));
-                continue;
-            }
             const bool inherited = inherited_property(property);
             if (inherited && (ascii_equal(*value, "inherit"_str) || ascii_equal(*value, "unset"_str) ||
                               (property == Property::Color && ascii_equal(*value, "currentColor"_str))))
                 continue;
-            rstd_try(apply_property(node.style.values, node.transform, node.display, property, *value, gradients,
-                                    position()),
-                     Err(Problem{_e, property_names[i]}));
-            if (inherited)
+            auto applied = property == Property::Opacity || property >= Property::ClipPath
+                               ? effect_property(node, property, *value)
+                               : apply_property(node.style.values, node.transform, node.display, property, *value,
+                                                paint_refs, position());
+            if (applied.is_err())
+                return Err(Problem{applied.unwrap_err(), property_names[i]});
+            if (inherited || property == Property::VectorEffect)
                 node.style.set(property);
         }
         const auto style = node.style.apply(parent.style);
@@ -832,7 +1177,16 @@ struct Reader {
                 else if (*units != "userSpaceOnUse"_str)
                     return Err(Problem{ErrorCode::InvalidValue, "clipPathUnits"_str});
             }
+        } else if (*element == Element::Marker) {
+            (void)rstd_try(read_marker(node, attributes));
+        } else if (*element == Element::Mask || *element == Element::Pattern || *element == Element::Filter) {
+            (void)rstd_try(read_effect(node, attributes));
+            if (*element == Element::Filter)
+                filter_builder = Some(FilterBuilder{});
         } else if (is_basic_shape(*element)) {
+            node.path_length = rstd_try(attributes.length("pathLength"_str));
+            if (node.path_length && *node.path_length < 0)
+                return Err(Problem{ErrorCode::InvalidValue, "pathLength"_str});
             node.path = rstd_try(shape_path(*element, attributes));
             if (node.path.len() > max_commands - commands)
                 return Err(Problem{ErrorCode::Limit, "source path commands"_str});
@@ -846,6 +1200,31 @@ struct Reader {
         return Ok(empty{});
     }
 
+    auto finish_paints() -> Result<Vec<PaintTarget>, Error> {
+        Vec<PaintTarget> resolved;
+        resolved.reserve(paint_refs.len());
+        for (const auto &paint : paint_refs) {
+            const auto id = paint.id.as_str();
+            const auto target = ids.get(id);
+            if (!target)
+                return Err(Error{ErrorCode::InvalidValue, paint.position.line, paint.position.column,
+                                 String::make("gradient reference target"_str)});
+            const auto kind = nodes[**target].element;
+            if (kind == Element::Pattern) {
+                resolved.push({true, **target});
+            } else if (is_gradient(kind)) {
+                const auto handle = rstd_try(
+                    gradients.reference(id, paint.position),
+                    Err(Error{_e, paint.position.line, paint.position.column, String::make("gradient reference"_str)}));
+                resolved.push({false, handle});
+            } else {
+                return Err(Error{ErrorCode::InvalidValue, paint.position.line, paint.position.column,
+                                 String::make("paint reference element"_str)});
+            }
+        }
+        return Ok(rstd::move(resolved));
+    }
+
     static void XMLCALL start_element(void *context, const XML_Char *name, const XML_Char **attributes) noexcept {
         auto &reader = *static_cast<Reader *>(context);
         auto result = reader.start(xml_text(name), Attributes{attributes});
@@ -853,10 +1232,23 @@ struct Reader {
             reader.stop(result.unwrap_err());
     }
 
-    static void XMLCALL end_element(void *context, const XML_Char *) noexcept {
+    static void XMLCALL end_element(void *context, const XML_Char *name) noexcept {
         auto &reader = *static_cast<Reader *>(context);
-        if (!reader.failure)
-            reader.scopes.pop();
+        if (reader.failure)
+            return;
+        const auto scope = reader.scopes.pop().unwrap();
+        if (scope.filter_primitive) {
+            auto result = reader.filter_builder->end(svg_local_name(xml_text(name)).unwrap_or(ref<str>{}));
+            if (result.is_err()) {
+                auto error = result.unwrap_err();
+                reader.stop({error.code, error.detail});
+            }
+        } else if (scope.node && reader.nodes[*scope.node].element == Element::Filter) {
+            auto filter = rstd::move(reader.filter_builder).unwrap().finish();
+            reader.filter_builder = None();
+            filter.interpolation = scope.style.filter_interpolation;
+            reader.filters.push(rstd::move(filter));
+        }
     }
 
     static void XMLCALL start_doctype(void *context, const XML_Char *, const XML_Char *, const XML_Char *,
@@ -897,9 +1289,13 @@ auto read(slice<u8> bytes) -> Result<Document, Error> {
         return Err(reader.error(
             {code == XML_ERROR_NO_MEMORY ? ErrorCode::Limit : ErrorCode::Xml, xml_text(XML_ErrorString(code))}));
     }
+    auto paints = rstd_try(reader.finish_paints());
     auto gradients = rstd_try(reader.gradients.finish());
-    auto content = rstd_try(normalize_content(reader.nodes.as_slice(), reader.ids, reader.viewport));
-    return Ok(Document::make(rstd::move(reader.viewport), rstd::move(content.shapes), rstd::move(gradients),
-                             rstd::move(content.clips)));
+    auto content = rstd_try(normalize_content(reader.nodes.as_slice(), reader.ids, reader.viewport, paints.as_slice(),
+                                              reader.marker_refs.as_slice(), rstd::move(reader.filters)));
+    return Ok(Document(rstd::sync::Arc<Document::Data>::make(
+        Document::Data{rstd::move(reader.viewport), rstd::move(content.shapes), rstd::move(gradients),
+                       rstd::move(content.clips), rstd::move(content.draws), rstd::move(content.layers),
+                       rstd::move(reader.dashes), rstd::move(content.filters), rstd::move(content.patterns)})));
 }
 } // namespace vecsvg

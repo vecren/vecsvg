@@ -26,12 +26,13 @@ enum class PathVerb { Move, Line, Quadratic, Cubic, Close };
 struct PathCommand {
     PathVerb verb{};
     Point end{}, control1{}, control2{};
+    bool marker_vertex{true};
 };
 
 enum class FillRule { NonZero, EvenOdd };
 enum class LineCap { Butt, Round, Square };
 enum class LineJoin { Miter, Round, Bevel };
-enum class PaintKind { None, Color, CurrentColor, Gradient };
+enum class PaintKind { None, Color, CurrentColor, Gradient, Pattern, ContextFill, ContextStroke };
 
 struct Color {
     double r{}, g{}, b{}, a{1};
@@ -42,6 +43,14 @@ struct Paint {
     Color color{};
     double opacity{1};
     usize gradient{};
+    usize pattern{};
+};
+
+struct GradientLength {
+    double value{};
+    bool percentage{};
+
+    auto resolve_diagonal(Size viewport) const -> double;
 };
 
 struct Stroke {
@@ -49,6 +58,13 @@ struct Stroke {
     double width{1}, miter_limit{4};
     LineCap cap{LineCap::Butt};
     LineJoin join{LineJoin::Miter};
+    Option<usize> dash;
+    GradientLength dash_offset;
+    bool non_scaling{};
+};
+
+struct Dash {
+    Vec<GradientLength> intervals;
 };
 
 struct Shape {
@@ -60,6 +76,7 @@ struct Shape {
     Rect bounds{};
     Option<usize> clip;
     Option<Size> user_viewport;
+    Option<double> path_length;
 };
 
 enum class ClipKind { Empty, Path, Union, Intersect };
@@ -77,9 +94,65 @@ enum class GradientUnits { ObjectBoundingBox, UserSpaceOnUse };
 enum class GradientSpread { Pad, Repeat, Reflect };
 enum class GradientInterpolation { Srgb, LinearRgb };
 
-struct GradientLength {
-    double value{};
-    bool percentage{};
+enum class BlendMode {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+    PlusLighter,
+};
+enum class MaskMode { None, Alpha, Luminance };
+enum class CompositeMode { Over, In, Out, Atop, Xor, Arithmetic };
+enum class FilterKind { Blur, Offset, ColorMatrix, Flood, Composite, Blend };
+
+struct FilterPrimitive {
+    FilterKind kind{};
+    usize input{}, input2{};
+    double x{}, y{};
+    Color color{};
+    double matrix[20]{}, coefficients[4]{};
+    BlendMode blend{BlendMode::Normal};
+    CompositeMode composite{CompositeMode::Over};
+};
+
+struct FilterGraph {
+    Vec<FilterPrimitive> steps;
+    GradientInterpolation interpolation{GradientInterpolation::LinearRgb};
+};
+
+enum class DrawKind { Shape, Fill, Stroke, BeginLayer, BeginMask, EndLayer };
+struct DrawCommand {
+    DrawKind kind{};
+    usize index{};
+};
+
+struct Layer {
+    double opacity{1};
+    BlendMode blend{BlendMode::Normal};
+    MaskMode mask{MaskMode::None};
+    Option<usize> filter;
+    Option<Rect> region;
+    Transform transform;
+    Option<usize> clip;
+};
+
+struct Pattern {
+    Size size;
+    Transform transform;
+    Vec<DrawCommand> draws;
+    Option<Size> user_viewport;
 };
 
 struct GradientStop {
@@ -135,13 +208,16 @@ class Document {
         Vec<Shape> shapes;
         Vec<Gradient> gradients;
         Vec<ClipNode> clips;
+        Vec<DrawCommand> draws;
+        Vec<Layer> layers;
+        Vec<Dash> dashes;
+        Vec<FilterGraph> filters;
+        Vec<Pattern> patterns;
     };
 
     rstd::sync::Arc<Data> data_;
     explicit Document(rstd::sync::Arc<Data> data) : data_(rstd::move(data)) {}
     friend auto read(slice<u8>) -> Result<Document, Error>;
-
-    static auto make(Viewport viewport, Vec<Shape> shapes, Vec<Gradient> gradients, Vec<ClipNode> clips) -> Document;
 
   public:
     Document(const Document &other) : data_(other.data_.clone()) {}
@@ -157,5 +233,10 @@ class Document {
     auto shapes() const -> slice<Shape> { return data_->shapes.as_slice(); }
     auto gradients() const -> slice<Gradient> { return data_->gradients.as_slice(); }
     auto clips() const -> slice<ClipNode> { return data_->clips.as_slice(); }
+    auto draws() const -> slice<DrawCommand> { return data_->draws.as_slice(); }
+    auto layers() const -> slice<Layer> { return data_->layers.as_slice(); }
+    auto dashes() const -> slice<Dash> { return data_->dashes.as_slice(); }
+    auto filters() const -> slice<FilterGraph> { return data_->filters.as_slice(); }
+    auto patterns() const -> slice<Pattern> { return data_->patterns.as_slice(); }
 };
 }

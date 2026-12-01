@@ -24,6 +24,10 @@ enum class Element {
     Use,
     Symbol,
     ClipPath,
+    Mask,
+    Pattern,
+    Filter,
+    Marker,
 };
 
 enum class Property {
@@ -46,7 +50,26 @@ enum class Property {
     StopOpacity,
     ClipRule,
     ClipPath,
+    StrokeDasharray,
+    StrokeDashoffset,
+    VectorEffect,
+    PaintOrder,
+    MixBlendMode,
+    Isolation,
+    Mask,
+    MaskType,
+    Filter,
+    FilterInterpolation,
+    Marker,
+    MarkerStart,
+    MarkerMid,
+    MarkerEnd,
     Count,
+};
+
+enum class PaintPhase { Fill, Stroke, Markers };
+struct PaintOrder {
+    PaintPhase phases[3]{PaintPhase::Fill, PaintPhase::Stroke, PaintPhase::Markers};
 };
 
 struct Style {
@@ -56,16 +79,30 @@ struct Style {
     Option<Color> color;
     bool visible{true};
     GradientInterpolation interpolation{GradientInterpolation::Srgb};
+    GradientInterpolation filter_interpolation{GradientInterpolation::LinearRgb};
     FillRule clip_rule{FillRule::NonZero};
+    PaintOrder order;
+    Option<usize> markers[3];
 };
 
 struct StyleOverrides {
     Style values;
-    unsigned present{};
+    u64 present{};
 
-    void set(Property property) { present |= 1u << unsigned(property); }
-    auto has(Property property) const -> bool { return (present & (1u << unsigned(property))) != 0; }
+    void set(Property property) { present = u64(present.to_primitive() | (1ull << unsigned(property))); }
+    auto has(Property property) const -> bool { return (present.to_primitive() & (1ull << unsigned(property))) != 0; }
     auto apply(Style inherited) const -> Style;
+};
+
+struct EffectRect {
+    Option<GradientLength> x, y, width, height;
+    Option<bool> object_units, object_content;
+};
+
+struct MarkerDefinition {
+    enum class Orient { Fixed, Auto, AutoStartReverse } orient{Orient::Fixed};
+    double angle{}, ref_x{}, ref_y{};
+    bool stroke_units{true};
 };
 
 struct SourceNode {
@@ -78,7 +115,17 @@ struct SourceNode {
     FillRule inherited_clip_rule{FillRule::NonZero};
     bool inherited_visibility{true};
     Viewport viewport;
-    Option<String> href, clip;
+    Option<String> href, clip, mask, filter;
+    Option<double> path_length;
+    double opacity{1};
+    BlendMode blend{BlendMode::Normal};
+    bool isolate{};
+    EffectRect effect;
+    bool pattern_transform{}, pattern_alignment{};
+    MaskMode mask_mode{MaskMode::Luminance};
+    Option<usize> filter_definition;
+    MarkerDefinition marker;
+    Style inherited_style;
     Vec<usize> children;
     Vec<PathCommand> path;
     Rect bounds{};
@@ -89,10 +136,25 @@ using ElementIds = rstd::collections::HashMap<String, usize>;
 struct Content {
     Vec<Shape> shapes;
     Vec<ClipNode> clips;
+    Vec<DrawCommand> draws;
+    Vec<Layer> layers;
+    Vec<FilterGraph> filters;
+    Vec<Pattern> patterns;
+};
+
+struct PaintTarget {
+    bool pattern{};
+    usize index{};
+};
+struct PendingReference {
+    String id;
+    SourcePosition position;
 };
 
 auto is_basic_shape(Element element) -> bool;
 auto is_container(Element element) -> bool;
-auto normalize_content(slice<SourceNode> nodes, const ElementIds &ids, const Viewport &viewport)
+auto parse_blend(ref<str> value) -> Result<BlendMode, ErrorCode>;
+auto normalize_content(slice<SourceNode> nodes, const ElementIds &ids, const Viewport &viewport,
+                       slice<PaintTarget> paints, slice<PendingReference> markers, Vec<FilterGraph> filters)
     -> Result<Content, Error>;
 } // namespace vecsvg::detail
