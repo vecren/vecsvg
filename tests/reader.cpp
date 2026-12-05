@@ -21,6 +21,16 @@ void expect_error(ref<str> text, ErrorCode code, ref<str> detail = {}) {
 }
 } // namespace
 
+TEST(SvgReader, ShapeRenderingHintKeepsVectorGeometry) {
+    auto result = svg(R"svg(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"
+            shape-rendering="crispEdges">
+        <rect width="32" height="32" fill="#ffffff"/>
+        <path style="shape-rendering:geometricPrecision" fill="#000000" d="M4 4h8v8H4V4"/>
+    </svg>)svg"_str);
+    ASSERT_TRUE(result.is_ok());
+    EXPECT_EQ(result->shapes().len(), usize(2));
+}
+
 TEST(SvgReader, CompactPathsAndSmoothCurves) {
     auto result = svg(R"svg(<svg>
         <path d="m1.5.5 2-3z h2 v2"/>

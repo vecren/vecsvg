@@ -178,6 +178,15 @@ auto property_kind(ref<str> name, bool css) -> Option<Property> {
     return None();
 }
 
+auto ignored_rendering_hint(ref<str> name, ref<str> value, bool css) -> bool {
+    if (!(css ? ascii_equal(name, "shape-rendering"_str) : name == "shape-rendering"_str))
+        return false;
+    // This hint does not change vector geometry; rasterization keeps its default policy.
+    value = value.trim_ascii();
+    return value == "auto"_str || value == "optimizeSpeed"_str ||
+           value == "crispEdges"_str || value == "geometricPrecision"_str;
+}
+
 auto ignored_attribute(ref<str> name) -> bool {
     if (auto local = name.strip_prefix(xml_namespace))
         return *local == "lang"_str || *local == "space"_str;
@@ -262,6 +271,8 @@ auto style_declarations(ref<str> css, Declarations &declarations) -> Result<empt
             return Err(Problem{ErrorCode::InvalidValue, "style"_str});
         auto [key, value] = *pair;
         key = key.trim_ascii();
+        if (ignored_rendering_hint(key, value, true))
+            continue;
         auto property = property_kind(key, true);
         if (property.is_none())
             return Err(Problem{ErrorCode::Unsupported, key});
@@ -288,6 +299,8 @@ struct Attributes {
             if (++count > max_attributes)
                 return Err(Problem{ErrorCode::Limit, "attributes"_str});
             auto name = xml_text(attr[0]);
+            if (ignored_rendering_hint(name, xml_text(attr[1]), false))
+                continue;
             if (auto property = property_kind(name, false))
                 result.set(*property, xml_text(attr[1]).trim_ascii());
             else if (name == "style"_str)
