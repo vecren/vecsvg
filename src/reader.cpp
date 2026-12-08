@@ -25,6 +25,7 @@ using namespace detail;
 constexpr auto namespace_separator = '\x1f';
 constexpr auto xml_namespace = "http://www.w3.org/XML/1998/namespace\x1f"_str;
 constexpr auto svg_namespace = "http://www.w3.org/2000/svg\x1f"_str;
+constexpr auto xlink_namespace = "http://www.w3.org/1999/xlink\x1f"_str;
 constexpr auto xlink_href = "http://www.w3.org/1999/xlink\x1f"
                             "href"_str;
 constexpr usize max_input_bytes{2 * 1024 * 1024};
@@ -86,6 +87,7 @@ struct Scope {
 
 struct Declarations {
     Option<ref<str>> values[unsigned(Property::Count)];
+    Option<ref<str>> overflow;
     auto operator[](Property property) -> Option<ref<str>> & { return values[unsigned(property)]; }
 
     void set(Property property, ref<str> value) {
@@ -190,6 +192,8 @@ auto ignored_rendering_hint(ref<str> name, ref<str> value, bool css) -> bool {
 auto ignored_attribute(ref<str> name) -> bool {
     if (auto local = name.strip_prefix(xml_namespace))
         return *local == "lang"_str || *local == "space"_str;
+    if (name.contains("\x1f"_str))
+        return !name.starts_with(svg_namespace) && !name.starts_with(xlink_namespace);
     return name == "id"_str || name == "class"_str || name == "version"_str || name == "role"_str ||
            name == "focusable"_str || name == "tabindex"_str || name == "lang"_str || name.starts_with("aria-"_str) ||
            name.starts_with("data-"_str);
@@ -254,7 +258,29 @@ auto geometry_attribute(Element element, ref<str> name) -> bool {
     }
 }
 
-auto style_declarations(ref<str> css, Declarations &declarations) -> Result<empty, Problem> {
+enum class InlineLayout { Svg, IconAbsolute, IconViewBox };
+
+auto set_declaration(Declarations &declarations, Element element, ref<str> key, ref<str> value, bool css,
+                     InlineLayout layout = InlineLayout::Svg) -> bool {
+    if (ignored_rendering_hint(key, value, css))
+        return true;
+    if (auto property = property_kind(key, css)) {
+        declarations.set(*property, value.trim_ascii());
+        return true;
+    }
+    const auto matches = [&](ref<str> name) { return css ? ascii_equal(key, name) : key == name; };
+    if ((element == Element::Svg || element == Element::Path) && matches("overflow"_str)) {
+        if (element == Element::Svg)
+            declarations.overflow = Some(value.trim_ascii());
+        return true;
+    }
+    return css && element == Element::Svg && layout != InlineLayout::Svg &&
+           (matches("vertical-align"_str) ||
+            (layout == InlineLayout::IconViewBox && (matches("width"_str) || matches("height"_str))));
+}
+
+auto style_declarations(ref<str> css, Declarations &declarations, Element element,
+                        InlineLayout layout = InlineLayout::Svg) -> Result<empty, Problem> {
     while (!(css = css.trim_ascii()).is_empty()) {
         auto declaration = css;
         if (auto pair = css.split_once(";"_str)) {
@@ -271,12 +297,8 @@ auto style_declarations(ref<str> css, Declarations &declarations) -> Result<empt
             return Err(Problem{ErrorCode::InvalidValue, "style"_str});
         auto [key, value] = *pair;
         key = key.trim_ascii();
-        if (ignored_rendering_hint(key, value, true))
-            continue;
-        auto property = property_kind(key, true);
-        if (property.is_none())
+        if (!set_declaration(declarations, element, key, value, true, layout))
             return Err(Problem{ErrorCode::Unsupported, key});
-        declarations.set(*property, value.trim_ascii());
     }
     return Ok(empty{});
 }
@@ -291,25 +313,20 @@ struct Attributes {
         return None();
     }
 
-    auto declarations(Element element) const -> Result<Declarations, Problem> {
+    auto declarations(Element element, InlineLayout layout) const -> Result<Declarations, Problem> {
         Declarations result{};
         Option<ref<str>> style;
-        usize count{};
         for (auto attr = pairs; attr[0]; attr += 2) {
-            if (++count > max_attributes)
-                return Err(Problem{ErrorCode::Limit, "attributes"_str});
             auto name = xml_text(attr[0]);
-            if (ignored_rendering_hint(name, xml_text(attr[1]), false))
+            if (set_declaration(result, element, name, xml_text(attr[1]), false))
                 continue;
-            if (auto property = property_kind(name, false))
-                result.set(*property, xml_text(attr[1]).trim_ascii());
-            else if (name == "style"_str)
+            if (name == "style"_str)
                 style = Some(xml_text(attr[1]));
-            else if (!geometry_attribute(element, name) && !ignored_attribute(name))
+            else if (!ignored_attribute(name) && !geometry_attribute(element, name))
                 return Err(Problem{ErrorCode::Unsupported, name});
         }
         if (style)
-            rstd_try(style_declarations(*style, result));
+            rstd_try(style_declarations(*style, result, element, layout));
         return Ok(result);
     }
 
@@ -808,7 +825,10 @@ auto preserve_aspect_ratio(Viewport &viewport, ref<str> text) -> bool {
     return true;
 }
 
-auto root_viewport(const Attributes &attributes, bool dimensions = true) -> Result<Viewport, Problem> {
+enum class ViewportSizing { Attributes, Icon, Deferred };
+
+auto root_viewport(const Attributes &attributes, ViewportSizing sizing = ViewportSizing::Attributes)
+    -> Result<Viewport, Problem> {
     const auto dimension = [&](ref<str> name) -> Result<Option<double>, Problem> {
         if (auto value = attributes.find(name)) {
             if (auto percent = value->strip_suffix("%"_str)) {
@@ -823,18 +843,27 @@ auto root_viewport(const Attributes &attributes, bool dimensions = true) -> Resu
         return attributes.length(name, true);
     };
     Viewport result;
-    if (dimensions) {
+    const auto view_box = attributes.find("viewBox"_str);
+    if (sizing == ViewportSizing::Attributes || (sizing == ViewportSizing::Icon && !view_box)) {
         result.width = rstd_try(dimension("width"_str));
         result.height = rstd_try(dimension("height"_str));
     }
     if (result.width.unwrap_or(0) < 0 || result.height.unwrap_or(0) < 0)
         return Err(Problem{ErrorCode::InvalidValue, "viewport size"_str});
-    if (auto view_box = attributes.find("viewBox"_str)) {
+    if (view_box) {
         auto parsed = rstd_try(detail::parse_view_box(*view_box), Err(Problem{_e, "viewBox"_str}));
         if (parsed.width < 0 || parsed.height < 0)
             return Err(Problem{ErrorCode::InvalidValue, "viewBox"_str});
         result.view_box = Some(parsed);
+        if (sizing == ViewportSizing::Icon) {
+            if (parsed.width == 0 || parsed.height == 0)
+                return Err(Problem{ErrorCode::InvalidValue, "viewBox"_str});
+            result.width = Some(parsed.width);
+            result.height = Some(parsed.height);
+        }
     }
+    if (sizing == ViewportSizing::Icon && (!result.width || !result.height))
+        return Err(Problem{ErrorCode::InvalidValue, "viewport size"_str});
     if (auto align = attributes.find("preserveAspectRatio"_str))
         if (!preserve_aspect_ratio(result, *align))
             return Err(Problem{ErrorCode::InvalidValue, "preserveAspectRatio"_str});
@@ -901,6 +930,7 @@ auto valid(Transform value) -> bool {
 
 struct Reader {
     XML_Parser parser;
+    bool icon;
     Vec<Scope> scopes;
     Vec<SourceNode> nodes;
     ElementIds ids{ElementIds::make()};
@@ -941,23 +971,17 @@ struct Reader {
     }
 
     auto start_primitive(ref<str> name, const Attributes &attributes) -> Result<empty, Problem> {
-        if (name.is_empty())
-            return Err(Problem{ErrorCode::Unsupported, "filter primitive namespace"_str});
         Vec<FilterAttribute> values;
         Declarations declarations{};
-        usize count{};
         for (auto attr = attributes.pairs; attr[0]; attr += 2) {
-            if (++count > max_attributes)
-                return Err(Problem{ErrorCode::Limit, "attributes"_str});
             auto key = xml_text(attr[0]);
             const auto value = xml_text(attr[1]).trim_ascii();
-            if (auto property = property_kind(key, false))
-                declarations.set(*property, value);
-            else if (key != "style"_str && !ignored_attribute(key))
+            if (key != "style"_str && !ignored_attribute(key) &&
+                !set_declaration(declarations, Element::Filter, key, value, false))
                 values.push({key, value});
         }
         if (auto style = attributes.find("style"_str))
-            (void)rstd_try(style_declarations(*style, declarations));
+            (void)rstd_try(style_declarations(*style, declarations, Element::Filter));
         const bool has_flood = name == "feFlood"_str || name == "feDropShadow"_str;
         for (unsigned i{}; i < unsigned(Property::Count); ++i) {
             const auto property = Property(i);
@@ -1117,7 +1141,7 @@ struct Reader {
             node.filter_definition = Some(usize(filters.len()));
         } else {
             node.effect = rstd_try(effect_box(attributes, "patternUnits"_str, "patternContentUnits"_str));
-            node.viewport = rstd_try(root_viewport(attributes, false));
+            node.viewport = rstd_try(root_viewport(attributes, ViewportSizing::Deferred));
             node.pattern_alignment = attributes.find("preserveAspectRatio"_str).is_some();
             if (auto value = attributes.find("patternTransform"_str)) {
                 node.transform = rstd_try(detail::parse_transform(*value), Err(Problem{_e, "patternTransform"_str}));
@@ -1137,14 +1161,18 @@ struct Reader {
             return Err(Problem{ErrorCode::Limit, "element depth"_str});
         if (++elements > max_elements)
             return Err(Problem{ErrorCode::Limit, "element count"_str});
+        usize count{};
+        for (auto attr = attributes.pairs; attr[0]; attr += 2)
+            if (++count > max_attributes)
+                return Err(Problem{ErrorCode::Limit, "attributes"_str});
         auto parent = scopes.is_empty() ? Scope{} : scopes[scopes.len() - usize(1)];
-        if (parent.skipped) {
+        const bool root = scopes.is_empty();
+        auto name = svg_local_name(raw_name);
+        if (parent.skipped || (!root && !name)) {
             scopes.push(Scope{.skipped = true});
             return Ok(empty{});
         }
-        auto name = svg_local_name(raw_name);
         auto element = name ? element_kind(*name) : None();
-        const bool root = scopes.is_empty();
         if (root && (!element || *element != Element::Svg))
             return Err(Problem{ErrorCode::InvalidValue, "root svg element"_str});
         if (element && *element == Element::Metadata) {
@@ -1155,11 +1183,16 @@ struct Reader {
             return Ok(empty{});
         }
         if (filter_builder)
-            return start_primitive(name.unwrap_or(ref<str>{}), attributes);
+            return start_primitive(*name, attributes);
         if (!element || (!root && *element == Element::Svg))
             return Err(Problem{ErrorCode::Unsupported, name.unwrap_or(raw_name)});
 
-        auto declarations = rstd_try(attributes.declarations(*element));
+        auto layout = InlineLayout::Svg;
+        if (root && icon) {
+            viewport = rstd_try(root_viewport(attributes, ViewportSizing::Icon));
+            layout = viewport.view_box ? InlineLayout::IconViewBox : InlineLayout::IconAbsolute;
+        }
+        auto declarations = rstd_try(attributes.declarations(*element, layout));
         if (*element == Element::Stop) {
             if (!parent.gradient)
                 return Err(Problem{ErrorCode::InvalidValue, "stop parent"_str});
@@ -1218,7 +1251,13 @@ struct Reader {
         }
 
         if (root) {
-            viewport = rstd_try(root_viewport(attributes));
+            if (!icon)
+                viewport = rstd_try(root_viewport(attributes));
+            if (auto overflow = declarations.overflow) {
+                if (!ascii_equal(*overflow, "hidden"_str))
+                    return Err(Problem{ErrorCode::Unsupported, "overflow"_str});
+                viewport.overflow_hidden = true;
+            }
             viewport.transform = node.transform;
             node.transform = {};
         } else if (*element == Element::Use || *element == Element::Symbol) {
@@ -1331,13 +1370,13 @@ struct Reader {
 };
 } // namespace
 
-auto read(slice<u8> bytes) -> Result<Document, Error> {
+auto Document::read_svg(slice<u8> bytes, bool icon) -> Result<Document, Error> {
     if (bytes.len() > max_input_bytes)
         return Err(Error{ErrorCode::Limit, {}, {}, String::make("input size"_str)});
     auto parser = XML_ParserCreateNS("UTF-8", namespace_separator);
     if (!parser)
         return Err(Error{ErrorCode::Limit, {}, {}, String::make("XML parser allocation"_str)});
-    Reader reader{.parser = parser};
+    Reader reader{.parser = parser, .icon = icon};
     XML_SetUserData(parser, &reader);
     XML_SetElementHandler(parser, Reader::start_element, Reader::end_element);
     XML_SetStartDoctypeDeclHandler(parser, Reader::start_doctype);
@@ -1360,4 +1399,8 @@ auto read(slice<u8> bytes) -> Result<Document, Error> {
                        rstd::move(content.clips), rstd::move(content.draws), rstd::move(content.layers),
                        rstd::move(reader.dashes), rstd::move(content.filters), rstd::move(content.patterns)})));
 }
+
+auto read(slice<u8> bytes) -> Result<Document, Error> { return Document::read_svg(bytes, false); }
+
+auto read_icon(slice<u8> bytes) -> Result<Document, Error> { return Document::read_svg(bytes, true); }
 } // namespace vecsvg

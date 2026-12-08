@@ -142,11 +142,12 @@ TEST(SvgReader, ViewportMappingPreservesTransformOrder) {
 }
 
 TEST(SvgReader, NamespaceAndNonRenderedNodes) {
-    auto result = svg(R"svg(<s:svg xmlns:s="http://www.w3.org/2000/svg" xmlns:m="urn:metadata">
+    auto result = svg(R"svg(<s:svg xmlns:s="http://www.w3.org/2000/svg" xmlns:m="urn:metadata" m:version="1">
         <s:title>Paths &amp; shapes</s:title>
         <s:metadata><m:data/></s:metadata>
+        <m:data id="shape"><s:rect width="100" height="100"/><s:script/></m:data>
         <s:g display="none"><s:rect width="80" height="50"/></s:g>
-        <s:polygon points="10-10 20,0 10,10"/>
+        <s:polygon id="shape" m:points="not SVG points" points="10-10 20,0 10,10"/>
     </s:svg>)svg"_str);
     ASSERT_TRUE(result.is_ok());
     ASSERT_EQ(result->shapes().len(), usize(1));
@@ -157,12 +158,77 @@ TEST(SvgReader, NamespaceAndNonRenderedNodes) {
     expect_error("<svg xmlns='urn:other'/>"_str, ErrorCode::InvalidValue);
 }
 
+TEST(SvgReader, IconUsesViewBoxInsteadOfRootLayout) {
+    const auto input = R"svg(<svg width="20mm" height="10mm" viewBox="10 20 40 20"
+            preserveAspectRatio="xMinYMax slice"
+            style="WIDTH:1em; height:1em; vertical-align:middle; fill:currentColor; overflow:hidden">
+        <path d="M0 0H45V50Z" style="overflow:hidden; fill-opacity:.5"/>
+    </svg>)svg"_str;
+    expect_error(input, ErrorCode::Unsupported, "WIDTH"_str);
+    expect_error("<svg width='20mm' viewBox='0 0 40 20'/>"_str, ErrorCode::InvalidValue, "width"_str);
+    expect_error("<svg style='vertical-align:middle'/>"_str, ErrorCode::Unsupported, "vertical-align"_str);
+    auto result = read_icon(input.as_bytes());
+    ASSERT_TRUE(result.is_ok());
+    const auto &viewport = result->viewport();
+    EXPECT_EQ(*viewport.width, 40.);
+    EXPECT_EQ(*viewport.height, 20.);
+    EXPECT_EQ(viewport.aspect, Aspect::Slice);
+    EXPECT_EQ(viewport.x, Align::Min);
+    EXPECT_EQ(viewport.y, Align::Max);
+    EXPECT_EQ(viewport.mapping({0, 0, 40, 20}).e, -10.);
+    EXPECT_EQ(viewport.mapping({0, 0, 40, 20}).f, -20.);
+    EXPECT_TRUE(viewport.overflow_hidden);
+    ASSERT_EQ(result->shapes().len(), usize(1));
+    EXPECT_EQ(result->shapes()[usize()].fill.kind, PaintKind::CurrentColor);
+    EXPECT_EQ(result->shapes()[usize()].fill.opacity, .5);
+
+    for (auto invalid : {"<svg width='20' height='10' viewBox='0 0 0 10'/>"_str, "<svg viewBox='0 0 20'/>"_str,
+                         "<svg viewBox='0 0 20 10'><path width='20'/></svg>"_str,
+                         "<svg viewBox='0 0 20 10'><rect style='width:1em'/></svg>"_str})
+        EXPECT_TRUE(read_icon(invalid.as_bytes()).is_err());
+}
+
+TEST(SvgReader, IconWithoutViewBoxUsesAbsoluteDimensions) {
+    auto result = read_icon("<svg width='40px' height='20' style='vertical-align:middle'>"
+                            "<path d='M0 0H40V20Z'/></svg>"_str.as_bytes());
+    ASSERT_TRUE(result.is_ok());
+    EXPECT_FALSE(result->viewport().view_box.is_some());
+    const auto size = result->viewport().intrinsic_size();
+    ASSERT_TRUE(size.is_some());
+    EXPECT_EQ(size->width, 40.);
+    EXPECT_EQ(size->height, 20.);
+    EXPECT_EQ(result->shapes().len(), usize(1));
+    for (auto invalid : {"<svg width='20'/>"_str, "<svg width='100%' height='20'/>"_str,
+                         "<svg style='width:1em;height:1em'/>"_str,
+                         "<svg width='40' height='20' style='width:1em'/>"_str})
+        EXPECT_TRUE(read_icon(invalid.as_bytes()).is_err());
+}
+
+TEST(SvgReader, OverflowIsScopedToRootViewport) {
+    auto root = svg("<svg width='80' height='60' overflow='visible' style='overflow: HIDDEN'/>"_str);
+    ASSERT_TRUE(root.is_ok());
+    EXPECT_TRUE(root->viewport().overflow_hidden);
+    EXPECT_EQ(*root->viewport().width, 80.);
+    EXPECT_EQ(*root->viewport().height, 60.);
+    auto path = svg("<svg><path d='M0 0H20V10Z' overflow='hidden'/></svg>"_str);
+    ASSERT_TRUE(path.is_ok());
+    EXPECT_FALSE(path->viewport().overflow_hidden);
+    expect_error("<svg overflow='scroll'/>"_str, ErrorCode::Unsupported, "overflow"_str);
+    expect_error("<svg><symbol style='overflow:hidden'/></svg>"_str, ErrorCode::Unsupported, "overflow"_str);
+}
+
 TEST(SvgReader, RejectsUnsupportedAndMalformedInput) {
     expect_error("<svg>\n<g></svg>"_str, ErrorCode::Xml);
     expect_error("<!DOCTYPE svg [<!ENTITY x 'small'>]><svg/>"_str, ErrorCode::Unsupported, "DOCTYPE"_str);
     expect_error("<svg><path fill='url(#paint)' d='M0 0H2V2Z'/></svg>"_str, ErrorCode::InvalidValue,
                  "gradient reference target"_str);
     expect_error("<svg>\n<g opacity='invalid'/></svg>"_str, ErrorCode::InvalidValue, "opacity"_str);
+    expect_error("<svg><foreignObject/></svg>"_str, ErrorCode::Unsupported, "foreignObject"_str);
+    expect_error("<svg xml:base='https://example.com/'/>"_str, ErrorCode::Unsupported);
+    expect_error("<svg xmlns:xlink='http://www.w3.org/1999/xlink'>"
+                 "<use xlink:href='https://example.com/icon.svg#i'/></svg>"_str, ErrorCode::Unsupported, "use href"_str);
+    expect_error("<svg xmlns:m='urn:metadata'><m:data><?xml-stylesheet href='remote.css'?></m:data></svg>"_str,
+                 ErrorCode::Unsupported, "xml-stylesheet"_str);
 }
 
 TEST(SvgReader, LinearGradientsResolveForwardReferencesAndTightBounds) {

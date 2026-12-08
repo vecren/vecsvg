@@ -190,6 +190,7 @@ struct Viewport {
     Align x{Align::Mid}, y{Align::Mid};
     Aspect aspect{Aspect::Meet};
     Transform transform{};
+    bool overflow_hidden{}; // Clip to the target rectangle before applying mapping().
 
     auto intrinsic_size() const -> Option<Size>;
     auto user_size(Size target) const -> Size;
@@ -219,7 +220,9 @@ class Document {
 
     rstd::sync::Arc<Data> data_;
     explicit Document(rstd::sync::Arc<Data> data) : data_(rstd::move(data)) {}
+    static auto read_svg(slice<u8> bytes, bool icon) -> Result<Document, Error>;
     friend auto read(slice<u8>) -> Result<Document, Error>;
+    friend auto read_icon(slice<u8>) -> Result<Document, Error>;
 
   public:
     Document(const Document &other) : data_(other.data_.clone()) {}
