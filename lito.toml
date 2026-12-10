@@ -7,13 +7,20 @@ license = "MIT OR Apache-2.0"
 [lib]
 module = "vecsvg"
 
+[features.vendored]
+default = false
+
+[external-dependencies.pkg-config.expat]
+module = "expat"
+condition = "!feature.vendored"
+
 [profile.base]
 rtti = false
 
 [dependencies]
 rstd-std = { version = "0.1.5", pub = true }
 licolor = { version = "0.1.0" }
-vecsvg-xml = { path = "xml" }
+expat = { version = "2.11.0", condition = "feature.vendored" }
 
 [dev-dependencies]
 rstd-test = { version = "0.1.5" }

@@ -198,9 +198,9 @@ TEST(SvgReader, IconWithoutViewBoxUsesAbsoluteDimensions) {
     EXPECT_EQ(size->width, 40.);
     EXPECT_EQ(size->height, 20.);
     EXPECT_EQ(result->shapes().len(), usize(1));
-    for (auto invalid : {"<svg width='20'/>"_str, "<svg width='100%' height='20'/>"_str,
-                         "<svg style='width:1em;height:1em'/>"_str,
-                         "<svg width='40' height='20' style='width:1em'/>"_str})
+    for (auto invalid :
+         {"<svg width='20'/>"_str, "<svg width='100%' height='20'/>"_str, "<svg style='width:1em;height:1em'/>"_str,
+          "<svg width='40' height='20' style='width:1em'/>"_str})
         EXPECT_TRUE(read_icon(invalid.as_bytes()).is_err());
 }
 
@@ -226,7 +226,8 @@ TEST(SvgReader, RejectsUnsupportedAndMalformedInput) {
     expect_error("<svg><foreignObject/></svg>"_str, ErrorCode::Unsupported, "foreignObject"_str);
     expect_error("<svg xml:base='https://example.com/'/>"_str, ErrorCode::Unsupported);
     expect_error("<svg xmlns:xlink='http://www.w3.org/1999/xlink'>"
-                 "<use xlink:href='https://example.com/icon.svg#i'/></svg>"_str, ErrorCode::Unsupported, "use href"_str);
+                 "<use xlink:href='https://example.com/icon.svg#i'/></svg>"_str,
+                 ErrorCode::Unsupported, "use href"_str);
     expect_error("<svg xmlns:m='urn:metadata'><m:data><?xml-stylesheet href='remote.css'?></m:data></svg>"_str,
                  ErrorCode::Unsupported, "xml-stylesheet"_str);
 }

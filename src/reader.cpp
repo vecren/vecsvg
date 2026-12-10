@@ -1,9 +1,5 @@
 module;
-#define XML_STATIC
-#define XML_ENABLE_VISIBILITY 0
 #include <expat.h>
-#undef XML_ENABLE_VISIBILITY
-#undef XML_STATIC
 #include <rstd/macro.hpp>
 
 module vecsvg;
@@ -185,8 +181,8 @@ auto ignored_rendering_hint(ref<str> name, ref<str> value, bool css) -> bool {
         return false;
     // This hint does not change vector geometry; rasterization keeps its default policy.
     value = value.trim_ascii();
-    return value == "auto"_str || value == "optimizeSpeed"_str ||
-           value == "crispEdges"_str || value == "geometricPrecision"_str;
+    return value == "auto"_str || value == "optimizeSpeed"_str || value == "crispEdges"_str ||
+           value == "geometricPrecision"_str;
 }
 
 auto ignored_attribute(ref<str> name) -> bool {

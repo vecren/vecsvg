@@ -741,7 +741,9 @@ struct Normalizer {
         Option<usize> layer;
         if (node.opacity != 1 || node.blend != BlendMode::Normal || node.isolate || links.clip || links.mask ||
             links.filter || symbol_rect)
-            layer = Some(allocate_layer({.opacity = node.opacity, .blend = node.blend, .transform = state.world,
+            layer = Some(allocate_layer({.opacity = node.opacity,
+                                         .blend = node.blend,
+                                         .transform = state.world,
                                          .blend_space = state.style.interpolation}));
 
         if (kind == Element::Use) {
