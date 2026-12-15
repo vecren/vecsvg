@@ -12,7 +12,7 @@ default = false
 
 [external-dependencies.pkg-config.expat]
 module = "expat"
-condition = "!feature.vendored"
+condition = '!feature.vendored && target.triple != "wasm32-unknown-unknown"'
 
 [profile.base]
 rtti = false
@@ -20,7 +20,9 @@ rtti = false
 [dependencies]
 rstd-std = { version = "0.1.5", pub = true }
 licolor = { version = "0.1.0" }
-expat = { version = "2.11.0", condition = "feature.vendored" }
+expat = { version = "2.11.0", condition = 'feature.vendored && target.triple != "wasm32-unknown-unknown"' }
+wasmto = { version = "0.1.0", condition = 'target.triple == "wasm32-unknown-unknown"' }
+wasmto-plugin = { version = "0.1.0", condition = 'target.triple == "wasm32-unknown-unknown"' }
 
 [dev-dependencies]
 rstd-test = { version = "0.1.5" }

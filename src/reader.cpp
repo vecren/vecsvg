@@ -1,5 +1,9 @@
 module;
+#if defined(__wasm32__) && __is_target_os(unknown)
+#define VECSVG_WEB_XML 1
+#else
 #include <expat.h>
+#endif
 #include <rstd/macro.hpp>
 
 module vecsvg;
@@ -8,6 +12,9 @@ import :content;
 import :geometry;
 import :gradient;
 import :filter;
+#if VECSVG_WEB_XML
+import wasmto;
+#endif
 import licolor;
 import rstd;
 
@@ -15,6 +22,10 @@ using namespace rstd::prelude;
 using namespace rstd::literals;
 
 namespace vecsvg {
+#if VECSVG_WEB_XML
+[[wasmto::bindgen(import, js_namespace("vecsvg"), js_name("parse"))]]
+auto parse_xml(ref<str> source) -> Result<wasmto::JsValue, wasmto::JsError>;
+#endif
 namespace {
 using namespace detail;
 
@@ -300,7 +311,7 @@ auto style_declarations(ref<str> css, Declarations &declarations, Element elemen
 }
 
 struct Attributes {
-    const XML_Char **pairs;
+    const char *const *pairs;
 
     auto find(ref<str> key) const -> Option<ref<str>> {
         for (auto attr = pairs; attr[0]; attr += 2)
@@ -925,7 +936,9 @@ auto valid(Transform value) -> bool {
 }
 
 struct Reader {
+#if !VECSVG_WEB_XML
     XML_Parser parser;
+#endif
     bool icon;
     Vec<Scope> scopes;
     Vec<SourceNode> nodes;
@@ -939,12 +952,16 @@ struct Reader {
     Option<Error> failure;
     usize elements{}, commands{};
 
+#if VECSVG_WEB_XML
+    auto position() const -> SourcePosition { return {}; }
+#else
     ~Reader() { XML_ParserFree(parser); }
 
     auto position() const -> SourcePosition {
         return {usize(XML_GetCurrentLineNumber(parser)), usize(XML_GetCurrentColumnNumber(parser) + 1)};
     }
 
+#endif
     auto error(Problem problem) const -> Error {
         const auto source = position();
         return {problem.code, source.line, source.column, String::make(problem.detail)};
@@ -952,7 +969,9 @@ struct Reader {
 
     void stop(Problem problem) {
         failure = Some(error(problem));
+#if !VECSVG_WEB_XML
         XML_StopParser(parser, XML_FALSE);
+#endif
     }
 
     auto add(SourceNode node, const Attributes &attributes, Option<usize> parent) -> Result<usize, Problem> {
@@ -1323,6 +1342,24 @@ struct Reader {
         return Ok(rstd::move(resolved));
     }
 
+    void end(ref<str> name) {
+        if (failure)
+            return;
+        const auto scope = scopes.pop().unwrap();
+        if (scope.filter_primitive) {
+            auto result = filter_builder->end(svg_local_name(name).unwrap_or(ref<str>{}));
+            if (result.is_err()) {
+                auto error = result.unwrap_err();
+                stop({error.code, error.detail});
+            }
+        } else if (scope.node && nodes[*scope.node].element == Element::Filter) {
+            auto filter = rstd::move(filter_builder).unwrap().finish();
+            filter_builder = None();
+            filters.push(rstd::move(filter));
+        }
+    }
+
+#if !VECSVG_WEB_XML
     static void XMLCALL start_element(void *context, const XML_Char *name, const XML_Char **attributes) noexcept {
         auto &reader = *static_cast<Reader *>(context);
         auto result = reader.start(xml_text(name), Attributes{attributes});
@@ -1331,21 +1368,7 @@ struct Reader {
     }
 
     static void XMLCALL end_element(void *context, const XML_Char *name) noexcept {
-        auto &reader = *static_cast<Reader *>(context);
-        if (reader.failure)
-            return;
-        const auto scope = reader.scopes.pop().unwrap();
-        if (scope.filter_primitive) {
-            auto result = reader.filter_builder->end(svg_local_name(xml_text(name)).unwrap_or(ref<str>{}));
-            if (result.is_err()) {
-                auto error = result.unwrap_err();
-                reader.stop({error.code, error.detail});
-            }
-        } else if (scope.node && reader.nodes[*scope.node].element == Element::Filter) {
-            auto filter = rstd::move(reader.filter_builder).unwrap().finish();
-            reader.filter_builder = None();
-            reader.filters.push(rstd::move(filter));
-        }
+        static_cast<Reader *>(context)->end(xml_text(name));
     }
 
     static void XMLCALL start_doctype(void *context, const XML_Char *, const XML_Char *, const XML_Char *,
@@ -1363,12 +1386,58 @@ struct Reader {
         if (xml_text(target) == "xml-stylesheet"_str)
             static_cast<Reader *>(context)->stop({ErrorCode::Unsupported, "xml-stylesheet"_str});
     }
+#endif
 };
 } // namespace
 
 auto Document::read_svg(slice<u8> bytes, bool icon) -> Result<Document, Error> {
     if (bytes.len() > max_input_bytes)
         return Err(Error{ErrorCode::Limit, {}, {}, String::make("input size"_str)});
+#if VECSVG_WEB_XML
+    Reader reader{.icon = icon};
+    const auto invalid = [&] { return reader.error({ErrorCode::Xml, "invalid XML"_str}); };
+    auto source = rstd_try(rstd::str_::from_utf8(bytes), Err(invalid()));
+    auto events = rstd_try(parse_xml(source), Err(invalid()));
+    if (auto rejected = events.as_string())
+        return Err(reader.error({ErrorCode::Unsupported, rejected->as_str()}));
+    auto count = events.array_length();
+    if (!count || *count == usize())
+        return Err(invalid());
+    for (usize i{}; i < *count; ++i) {
+        auto event = events.at(i);
+        if (auto end_name = event.as_string()) {
+            if (reader.scopes.is_empty())
+                return Err(invalid());
+            reader.end(end_name->as_str());
+        } else {
+            auto size = event.array_length();
+            if (!size || *size % usize(2) == usize())
+                return Err(invalid());
+            if (*size / usize(2) > max_attributes)
+                return Err(reader.error({ErrorCode::Limit, "attributes"_str}));
+            auto name = event.at(usize()).as_string();
+            if (!name)
+                return Err(invalid());
+            Vec<String> fields;
+            for (usize n{1}; n < *size; ++n) {
+                auto value = event.at(n).as_string();
+                if (!value)
+                    return Err(invalid());
+                value->push_str("\0"_str);
+                fields.push(value.take().unwrap());
+            }
+            Vec<const char *> pairs;
+            for (const auto &value : fields)
+                pairs.push(reinterpret_cast<const char *>(value.as_str().as_bytes().as_raw_ptr()));
+            pairs.push(nullptr);
+            rstd_try(reader.start(name->as_str(), Attributes{pairs.as_slice().as_raw_ptr()}), Err(reader.error(_e)));
+        }
+        if (reader.failure)
+            return Err(reader.failure.take().unwrap());
+    }
+    if (!reader.scopes.is_empty())
+        return Err(invalid());
+#else
     auto parser = XML_ParserCreateNS("UTF-8", namespace_separator);
     if (!parser)
         return Err(Error{ErrorCode::Limit, {}, {}, String::make("XML parser allocation"_str)});
@@ -1386,6 +1455,7 @@ auto Document::read_svg(slice<u8> bytes, bool icon) -> Result<Document, Error> {
         return Err(reader.error(
             {code == XML_ERROR_NO_MEMORY ? ErrorCode::Limit : ErrorCode::Xml, xml_text(XML_ErrorString(code))}));
     }
+#endif
     auto paints = rstd_try(reader.finish_paints());
     auto gradients = rstd_try(reader.gradients.finish());
     auto content = rstd_try(normalize_content(reader.nodes.as_slice(), reader.ids, reader.viewport, paints.as_slice(),
