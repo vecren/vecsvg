@@ -1,2 +1,10 @@
+<release version="0.1.1" date="2026-12-16">
+  <description>
+    <ul>
+      <li>Parse SVG documents and icons on wasm32 with the browser DOMParser, removing the Expat dependency for web builds.</li>
+      <li>Use web/xml.mjs to provide the vecsvg.parse import in the web host.</li>
+    </ul>
+  </description>
+</release>
 <release version="0.1.0" date="2026-12-11">
 </release>
