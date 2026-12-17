@@ -176,7 +176,7 @@ void FilterBuilder::name(ref<str> text, usize value) {
 }
 
 auto FilterBuilder::start(ref<str> tag, slice<FilterAttribute> attributes, GradientInterpolation interpolation,
-                          Color flood_color) -> Result<empty, FilterProblem> {
+                          Color flood_color, ReadOptions options) -> Result<empty, FilterProblem> {
     Attributes attrs{attributes};
     if (merge_) {
         if (tag != "feMergeNode"_str)
@@ -210,6 +210,9 @@ auto FilterBuilder::start(ref<str> tag, slice<FilterAttribute> attributes, Gradi
         op.kind = FilterKind::Blur;
         op.x = size.width;
         op.y = size.height;
+    } else if (tag == "feMorphology"_str && options.bypass_morphology) {
+        (void)rstd_try(attrs.allowed({"in"_str, "result"_str, "radius"_str, "operator"_str}));
+        op.kind = FilterKind::Offset;
     } else if (tag == "feOffset"_str) {
         (void)rstd_try(attrs.allowed({"in"_str, "result"_str, "dx"_str, "dy"_str}));
         op.kind = FilterKind::Offset;

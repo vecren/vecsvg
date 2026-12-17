@@ -35,7 +35,7 @@ class FilterBuilder {
     void name(ref<str> text, usize value);
 
   public:
-    auto start(ref<str> tag, slice<FilterAttribute> attributes, GradientInterpolation interpolation, Color flood_color)
+    auto start(ref<str> tag, slice<FilterAttribute> attributes, GradientInterpolation interpolation, Color flood_color, ReadOptions options)
         -> Result<empty, FilterProblem>;
     auto end(ref<str> tag) -> Result<empty, FilterProblem>;
     auto finish() && -> FilterGraph { return rstd::move(graph_); }

@@ -205,6 +205,12 @@ struct Error {
     String detail;
 };
 
+struct ReadOptions {
+    bool first_id_wins{};
+    // Keep the rest of a filter chain when morphology is unavailable.
+    bool bypass_morphology{};
+};
+
 class Document {
     struct Data {
         Viewport viewport;
@@ -220,8 +226,8 @@ class Document {
 
     rstd::sync::Arc<Data> data_;
     explicit Document(rstd::sync::Arc<Data> data) : data_(rstd::move(data)) {}
-    static auto read_svg(slice<u8> bytes, bool icon) -> Result<Document, Error>;
-    friend auto read(slice<u8>) -> Result<Document, Error>;
+    static auto read_svg(slice<u8> bytes, bool icon, ReadOptions options = {}) -> Result<Document, Error>;
+    friend auto read(slice<u8>, ReadOptions) -> Result<Document, Error>;
     friend auto read_icon(slice<u8>) -> Result<Document, Error>;
 
   public:

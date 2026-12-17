@@ -940,6 +940,7 @@ struct Reader {
     XML_Parser parser;
 #endif
     bool icon;
+    ReadOptions options;
     Vec<Scope> scopes;
     Vec<SourceNode> nodes;
     ElementIds ids{ElementIds::make()};
@@ -976,9 +977,12 @@ struct Reader {
 
     auto add(SourceNode node, const Attributes &attributes, Option<usize> parent) -> Result<usize, Problem> {
         const auto index = nodes.len();
-        if (auto id = attributes.find("id"_str); id && !id->is_empty())
-            if (ids.insert(String::make(*id), index))
+        if (auto id = attributes.find("id"_str); id && !id->is_empty()) {
+            if (!ids.get(*id))
+                ids.insert(String::make(*id), index);
+            else if (!options.first_id_wins)
                 return Err(Problem{ErrorCode::InvalidValue, "duplicate SVG id"_str});
+        }
         if (parent)
             nodes[*parent].children.push(usize(index));
         nodes.push(rstd::move(node));
@@ -1028,7 +1032,7 @@ struct Reader {
         }
         if (auto value = declarations[Property::FloodOpacity]; value && !initial(*value))
             flood.a *= rstd_try(opacity(*value), Err(Problem{_e, "flood-opacity"_str}));
-        (void)rstd_try(filter_builder->start(name, values.as_slice(), style.filter_interpolation, flood),
+        (void)rstd_try(filter_builder->start(name, values.as_slice(), style.filter_interpolation, flood, options),
                        Err(Problem{_e.code, _e.detail}));
         scopes.push(Scope{.style = style, .filter_primitive = true});
         return Ok(empty{});
@@ -1390,11 +1394,11 @@ struct Reader {
 };
 } // namespace
 
-auto Document::read_svg(slice<u8> bytes, bool icon) -> Result<Document, Error> {
+auto Document::read_svg(slice<u8> bytes, bool icon, ReadOptions options) -> Result<Document, Error> {
     if (bytes.len() > max_input_bytes)
         return Err(Error{ErrorCode::Limit, {}, {}, String::make("input size"_str)});
 #if VECSVG_WEB_XML
-    Reader reader{.icon = icon};
+    Reader reader{.icon = icon, .options = options};
     const auto invalid = [&] { return reader.error({ErrorCode::Xml, "invalid XML"_str}); };
     auto source = rstd_try(rstd::str_::from_utf8(bytes), Err(invalid()));
     auto events = rstd_try(parse_xml(source), Err(invalid()));
@@ -1441,7 +1445,7 @@ auto Document::read_svg(slice<u8> bytes, bool icon) -> Result<Document, Error> {
     auto parser = XML_ParserCreateNS("UTF-8", namespace_separator);
     if (!parser)
         return Err(Error{ErrorCode::Limit, {}, {}, String::make("XML parser allocation"_str)});
-    Reader reader{.parser = parser, .icon = icon};
+    Reader reader{.parser = parser, .icon = icon, .options = options};
     XML_SetUserData(parser, &reader);
     XML_SetElementHandler(parser, Reader::start_element, Reader::end_element);
     XML_SetStartDoctypeDeclHandler(parser, Reader::start_doctype);
@@ -1466,7 +1470,9 @@ auto Document::read_svg(slice<u8> bytes, bool icon) -> Result<Document, Error> {
                        rstd::move(reader.dashes), rstd::move(content.filters), rstd::move(content.patterns)})));
 }
 
-auto read(slice<u8> bytes) -> Result<Document, Error> { return Document::read_svg(bytes, false); }
+auto read(slice<u8> bytes, ReadOptions options) -> Result<Document, Error> {
+    return Document::read_svg(bytes, false, options);
+}
 
 auto read_icon(slice<u8> bytes) -> Result<Document, Error> { return Document::read_svg(bytes, true); }
 } // namespace vecsvg
