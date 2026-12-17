@@ -90,6 +90,7 @@ struct Scope {
     Option<usize> node, gradient;
     bool skipped{};
     bool filter_primitive{};
+    bool root_coordinates{};
 };
 
 struct Declarations {
@@ -877,7 +878,38 @@ auto root_viewport(const Attributes &attributes, ViewportSizing sizing = Viewpor
     return Ok(result);
 }
 
-auto shape_path(Element element, const Attributes &attributes) -> Result<Vec<PathCommand>, Problem> {
+struct ShapeGeometry {
+    usize index;
+    Element element;
+    GradientLength x, y, width, height;
+    Option<GradientLength> rx, ry;
+
+    auto path(Size view) const -> Result<Vec<PathCommand>, Problem> {
+        const auto resolve = [](GradientLength length, double extent) {
+            return length.percentage ? length.value * extent : length.value;
+        };
+        const auto left = resolve(x, view.width), top = resolve(y, view.height);
+        const auto w = resolve(width, view.width), h = resolve(height, view.height);
+        const auto a = element == Element::Circle ? width.resolve_diagonal(view) : resolve(rx ? *rx : GradientLength{}, view.width);
+        const auto b = element == Element::Circle ? a : resolve(ry ? *ry : GradientLength{}, view.height);
+        const auto horizontal = rx ? a : b, vertical = ry ? b : a;
+        if (!__builtin_isfinite(__builtin_fabs(left) + __builtin_fabs(w) + horizontal) ||
+            !__builtin_isfinite(__builtin_fabs(top) + __builtin_fabs(h) + vertical))
+            return Err(Problem{ErrorCode::InvalidValue, "shape bounds"_str});
+        if (element == Element::Line) {
+            Vec<PathCommand> commands;
+            commands.push(PathCommand{PathVerb::Move, {left, top}});
+            commands.push(PathCommand{PathVerb::Line, {w, h}});
+            return Ok(rstd::move(commands));
+        }
+        if (element == Element::Rect)
+            return Ok(detail::rect_path({left, top, w, h}, horizontal, vertical));
+        return Ok(detail::ellipse_path({left, top}, horizontal, vertical));
+    }
+};
+
+auto shape_path(Element element, const Attributes &attributes, usize index, bool root_coordinates,
+                const Viewport &viewport, Vec<ShapeGeometry> &pending) -> Result<Vec<PathCommand>, Problem> {
     if (element == Element::Path) {
         auto data = attributes.find("d"_str).unwrap_or(""_str);
         if (data.is_empty() || data == "none"_str)
@@ -888,46 +920,45 @@ auto shape_path(Element element, const Attributes &attributes) -> Result<Vec<Pat
         auto points = attributes.find("points"_str).unwrap_or(""_str);
         return Ok(rstd_try(detail::parse_points(points, element == Element::Polygon), Err(Problem{_e, "points"_str})));
     }
+    bool relative{};
+    auto length = [&](ref<str> key, bool dimension = false) -> Result<Option<GradientLength>, Problem> {
+        auto value = attributes.find(key);
+        if (!value || (dimension && *value == "auto"_str))
+            return Ok(Option<GradientLength>{});
+        auto parsed = rstd_try(gradient_length(*value), Err(Problem{_e, key}));
+        if (dimension && parsed.value < 0)
+            return Err(Problem{ErrorCode::InvalidValue, key});
+        relative |= parsed.percentage;
+        return Ok(Some(parsed));
+    };
+    ShapeGeometry geometry{index, element};
     if (element == Element::Line) {
-        auto x1 = rstd_try(attributes.length("x1"_str)).unwrap_or(0);
-        auto y1 = rstd_try(attributes.length("y1"_str)).unwrap_or(0);
-        auto x2 = rstd_try(attributes.length("x2"_str)).unwrap_or(0);
-        auto y2 = rstd_try(attributes.length("y2"_str)).unwrap_or(0);
-        Vec<PathCommand> commands;
-        commands.push(PathCommand{PathVerb::Move, {x1, y1}});
-        commands.push(PathCommand{PathVerb::Line, {x2, y2}});
-        return Ok(rstd::move(commands));
+        geometry.x = rstd_try(length("x1"_str)).unwrap_or(GradientLength{});
+        geometry.y = rstd_try(length("y1"_str)).unwrap_or(GradientLength{});
+        geometry.width = rstd_try(length("x2"_str)).unwrap_or(GradientLength{});
+        geometry.height = rstd_try(length("y2"_str)).unwrap_or(GradientLength{});
+    } else {
+        const bool rect = element == Element::Rect;
+        geometry.x = rstd_try(length(rect ? "x"_str : "cx"_str)).unwrap_or(GradientLength{});
+        geometry.y = rstd_try(length(rect ? "y"_str : "cy"_str)).unwrap_or(GradientLength{});
+        if (element == Element::Circle) {
+            geometry.width = rstd_try(length("r"_str, true)).unwrap_or(GradientLength{});
+        } else {
+            geometry.rx = rstd_try(length("rx"_str, true));
+            geometry.ry = rstd_try(length("ry"_str, true));
+            if (rect) {
+                geometry.width = rstd_try(length("width"_str, true)).unwrap_or(GradientLength{});
+                geometry.height = rstd_try(length("height"_str, true)).unwrap_or(GradientLength{});
+            }
+        }
     }
-    auto rx = rstd_try(attributes.length("rx"_str, true));
-    auto ry = rstd_try(attributes.length("ry"_str, true));
-    if (rx.unwrap_or(0) < 0 || ry.unwrap_or(0) < 0)
-        return Err(Problem{ErrorCode::InvalidValue, "rx or ry"_str});
-    if (element == Element::Rect) {
-        auto x = rstd_try(attributes.length("x"_str)).unwrap_or(0);
-        auto y = rstd_try(attributes.length("y"_str)).unwrap_or(0);
-        auto width = rstd_try(attributes.length("width"_str, true)).unwrap_or(0);
-        auto height = rstd_try(attributes.length("height"_str, true)).unwrap_or(0);
-        if (width < 0 || height < 0)
-            return Err(Problem{ErrorCode::InvalidValue, "rect size"_str});
-        if (!__builtin_isfinite(x + width) || !__builtin_isfinite(y + height))
-            return Err(Problem{ErrorCode::InvalidValue, "rect bounds"_str});
-        return Ok(
-            detail::rect_path({x, y, width, height}, rx.unwrap_or(ry.unwrap_or(0)), ry.unwrap_or(rx.unwrap_or(0))));
+    if (relative && !root_coordinates)
+        return Err(Problem{ErrorCode::Unsupported, "relative shape viewport"_str});
+    if (relative && !viewport.view_box) {
+        pending.push(rstd::move(geometry));
+        return Ok(Vec<PathCommand>{});
     }
-    auto x = rstd_try(attributes.length("cx"_str)).unwrap_or(0);
-    auto y = rstd_try(attributes.length("cy"_str)).unwrap_or(0);
-    if (element == Element::Circle) {
-        auto r = rstd_try(attributes.length("r"_str)).unwrap_or(0);
-        if (r < 0)
-            return Err(Problem{ErrorCode::InvalidValue, "r"_str});
-        rx = Some(r);
-        ry = Some(r);
-    }
-    auto horizontal = rx.unwrap_or(ry.unwrap_or(0));
-    auto vertical = ry.unwrap_or(rx.unwrap_or(0));
-    if (!__builtin_isfinite(__builtin_fabs(x) + horizontal) || !__builtin_isfinite(__builtin_fabs(y) + vertical))
-        return Err(Problem{ErrorCode::InvalidValue, "ellipse bounds"_str});
-    return Ok(detail::ellipse_path({x, y}, horizontal, vertical));
+    return geometry.path(viewport.user_size({}));
 }
 
 auto valid(Transform value) -> bool {
@@ -943,6 +974,7 @@ struct Reader {
     ReadOptions options;
     Vec<Scope> scopes;
     Vec<SourceNode> nodes;
+    Vec<ShapeGeometry> pending;
     ElementIds ids{ElementIds::make()};
     GradientTable gradients;
     Vec<PendingReference> paint_refs, marker_refs;
@@ -1308,7 +1340,7 @@ struct Reader {
             node.path_length = rstd_try(attributes.length("pathLength"_str));
             if (node.path_length && *node.path_length < 0)
                 return Err(Problem{ErrorCode::InvalidValue, "pathLength"_str});
-            node.path = rstd_try(shape_path(*element, attributes));
+            node.path = rstd_try(shape_path(*element, attributes, nodes.len(), parent.root_coordinates, viewport, pending));
             if (node.path.len() > max_commands - commands)
                 return Err(Problem{ErrorCode::Limit, "source path commands"_str});
             commands += node.path.len();
@@ -1317,7 +1349,9 @@ struct Reader {
         if (!valid(node.transform))
             return Err(Problem{ErrorCode::InvalidValue, "transform"_str});
         auto index = rstd_try(add(rstd::move(node), attributes, parent.node));
-        scopes.push(Scope{style, Some(index)});
+        Scope scope{style, Some(index)};
+        scope.root_coordinates = root || (*element == Element::Group && parent.root_coordinates);
+        scopes.push(rstd::move(scope));
         return Ok(empty{});
     }
 
@@ -1375,9 +1409,11 @@ struct Reader {
         static_cast<Reader *>(context)->end(xml_text(name));
     }
 
-    static void XMLCALL start_doctype(void *context, const XML_Char *, const XML_Char *, const XML_Char *,
-                                      int) noexcept {
-        static_cast<Reader *>(context)->stop({ErrorCode::Unsupported, "DOCTYPE"_str});
+    static void XMLCALL start_doctype(void *context, const XML_Char *name, const XML_Char *, const XML_Char *,
+                                      int internal_subset) noexcept {
+        auto &reader = *static_cast<Reader *>(context);
+        if (!reader.options.ignore_svg_doctype || internal_subset || xml_text(name) != "svg"_str)
+            reader.stop({ErrorCode::Unsupported, "DOCTYPE"_str});
     }
 
     static int XMLCALL external_entity(XML_Parser parser, const XML_Char *, const XML_Char *, const XML_Char *,
@@ -1394,7 +1430,24 @@ struct Reader {
 };
 } // namespace
 
-auto Document::read_svg(slice<u8> bytes, bool icon, ReadOptions options) -> Result<Document, Error> {
+struct ImageSource::State {
+    Viewport viewport;
+    Vec<SourceNode> nodes;
+    ElementIds ids;
+    Vec<ShapeGeometry> pending;
+    Vec<PaintTarget> paints;
+    Vec<PendingReference> markers;
+    Vec<FilterGraph> filters;
+    rstd::sync::Arc<Document::Resources> resources;
+    usize commands;
+};
+
+ImageSource::ImageSource(Box<State> state) : state_(rstd::move(state)) {}
+ImageSource::ImageSource(ImageSource &&) = default;
+auto ImageSource::operator=(ImageSource &&) -> ImageSource & = default;
+ImageSource::~ImageSource() = default;
+
+auto ImageSource::parse(slice<u8> bytes, bool icon, ReadOptions options) -> Result<ImageSource, Error> {
     if (bytes.len() > max_input_bytes)
         return Err(Error{ErrorCode::Limit, {}, {}, String::make("input size"_str)});
 #if VECSVG_WEB_XML
@@ -1462,17 +1515,63 @@ auto Document::read_svg(slice<u8> bytes, bool icon, ReadOptions options) -> Resu
 #endif
     auto paints = rstd_try(reader.finish_paints());
     auto gradients = rstd_try(reader.gradients.finish());
-    auto content = rstd_try(normalize_content(reader.nodes.as_slice(), reader.ids, reader.viewport, paints.as_slice(),
-                                              reader.marker_refs.as_slice(), rstd::move(reader.filters)));
+    auto resources = rstd::sync::Arc<Document::Resources>::make(
+        Document::Resources{rstd::move(gradients), rstd::move(reader.dashes)});
+    return Ok(ImageSource(Box<State>::make(State{
+        reader.viewport, rstd::move(reader.nodes), rstd::move(reader.ids), rstd::move(reader.pending),
+        rstd::move(paints), rstd::move(reader.marker_refs), rstd::move(reader.filters), rstd::move(resources),
+        reader.commands})));
+}
+
+auto ImageSource::read(slice<u8> bytes, ReadOptions options) -> Result<ImageSource, Error> {
+    return parse(bytes, false, options);
+}
+
+auto ImageSource::viewport() const -> const Viewport & { return state_->viewport; }
+auto ImageSource::needs_viewport() const -> bool { return !state_->pending.is_empty(); }
+
+auto ImageSource::resolve(Option<Size> target) -> Result<Document, Error> {
+    auto &state = *state_;
+    auto view = state.viewport;
+    if (needs_viewport()) {
+        if (!target)
+            target = view.intrinsic_size();
+        if (!target || !__builtin_isfinite(target->width) || !__builtin_isfinite(target->height) ||
+            target->width < 0 || target->height < 0)
+            return Err(Error{ErrorCode::Unsupported, {}, {}, String::make("shape viewport"_str)});
+        view.width = Some(double(target->width));
+        view.height = Some(double(target->height));
+        usize commands = state.commands;
+        for (const auto &pending : state.pending) {
+            auto &node = state.nodes[pending.index];
+            auto error = [&](ErrorCode code, ref<str> detail) {
+                return Error{code, node.position.line, node.position.column, String::make(detail)};
+            };
+            node.path = rstd_try(pending.path(*target), Err(error(_e.code, _e.detail)));
+            if (node.path.len() > max_commands - commands)
+                return Err(error(ErrorCode::Limit, "source path commands"_str));
+            commands += node.path.len();
+            node.bounds = rstd_try(detail::path_bounds(node.path.as_slice()), Err(error(_e, "shape bounds"_str)));
+        }
+    }
+    Vec<FilterGraph> filters;
+    for (const auto &filter : state.filters)
+        filters.push({Vec<FilterPrimitive>::from(filter.steps.as_slice())});
+    auto content = rstd_try(normalize_content(state.nodes.as_slice(), state.ids, view, state.paints.as_slice(),
+                                             state.markers.as_slice(), rstd::move(filters)));
     return Ok(Document(rstd::sync::Arc<Document::Data>::make(
-        Document::Data{rstd::move(reader.viewport), rstd::move(content.shapes), rstd::move(gradients),
+        Document::Data{state.viewport, rstd::move(content.shapes), state.resources.clone(),
                        rstd::move(content.clips), rstd::move(content.draws), rstd::move(content.layers),
-                       rstd::move(reader.dashes), rstd::move(content.filters), rstd::move(content.patterns)})));
+                       rstd::move(content.filters), rstd::move(content.patterns)})));
 }
 
 auto read(slice<u8> bytes, ReadOptions options) -> Result<Document, Error> {
-    return Document::read_svg(bytes, false, options);
+    auto image = rstd_try(ImageSource::read(bytes, options));
+    return image.resolve();
 }
 
-auto read_icon(slice<u8> bytes) -> Result<Document, Error> { return Document::read_svg(bytes, true); }
+auto read_icon(slice<u8> bytes) -> Result<Document, Error> {
+    auto image = rstd_try(ImageSource::parse(bytes, true, {}));
+    return image.resolve();
+}
 } // namespace vecsvg

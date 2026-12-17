@@ -209,27 +209,31 @@ struct ReadOptions {
     bool first_id_wins{};
     // Keep the rest of a filter chain when morphology is unavailable.
     bool bypass_morphology{};
+    // Skip only the declaration. Internal subsets and external entities stay disabled.
+    bool ignore_svg_doctype{};
 };
 
+class ImageSource;
+
 class Document {
+    friend class ImageSource;
+    struct Resources {
+        Vec<Gradient> gradients;
+        Vec<Dash> dashes;
+    };
     struct Data {
         Viewport viewport;
         Vec<Shape> shapes;
-        Vec<Gradient> gradients;
+        rstd::sync::Arc<Resources> resources;
         Vec<ClipNode> clips;
         Vec<DrawCommand> draws;
         Vec<Layer> layers;
-        Vec<Dash> dashes;
         Vec<FilterGraph> filters;
         Vec<Pattern> patterns;
     };
 
     rstd::sync::Arc<Data> data_;
     explicit Document(rstd::sync::Arc<Data> data) : data_(rstd::move(data)) {}
-    static auto read_svg(slice<u8> bytes, bool icon, ReadOptions options = {}) -> Result<Document, Error>;
-    friend auto read(slice<u8>, ReadOptions) -> Result<Document, Error>;
-    friend auto read_icon(slice<u8>) -> Result<Document, Error>;
-
   public:
     Document(const Document &other) : data_(other.data_.clone()) {}
     auto operator=(const Document &other) -> Document & {
@@ -242,12 +246,31 @@ class Document {
 
     auto viewport() const -> const Viewport & { return data_->viewport; }
     auto shapes() const -> slice<Shape> { return data_->shapes.as_slice(); }
-    auto gradients() const -> slice<Gradient> { return data_->gradients.as_slice(); }
+    auto gradients() const -> slice<Gradient> { return data_->resources->gradients.as_slice(); }
     auto clips() const -> slice<ClipNode> { return data_->clips.as_slice(); }
     auto draws() const -> slice<DrawCommand> { return data_->draws.as_slice(); }
     auto layers() const -> slice<Layer> { return data_->layers.as_slice(); }
-    auto dashes() const -> slice<Dash> { return data_->dashes.as_slice(); }
+    auto dashes() const -> slice<Dash> { return data_->resources->dashes.as_slice(); }
     auto filters() const -> slice<FilterGraph> { return data_->filters.as_slice(); }
     auto patterns() const -> slice<Pattern> { return data_->patterns.as_slice(); }
+};
+
+// Parsed SVG geometry can depend on a viewport chosen later by CSS.
+class ImageSource {
+    struct State;
+    Box<State> state_;
+    explicit ImageSource(Box<State> state);
+    static auto parse(slice<u8> bytes, bool icon, ReadOptions options) -> Result<ImageSource, Error>;
+    friend auto read(slice<u8>, ReadOptions) -> Result<Document, Error>;
+    friend auto read_icon(slice<u8>) -> Result<Document, Error>;
+
+  public:
+    ImageSource(ImageSource &&);
+    auto operator=(ImageSource &&) -> ImageSource &;
+    ~ImageSource();
+    static auto read(slice<u8> bytes, ReadOptions options = {}) -> Result<ImageSource, Error>;
+    auto viewport() const -> const Viewport &;
+    auto needs_viewport() const -> bool;
+    auto resolve(Option<Size> target = {}) -> Result<Document, Error>;
 };
 }
