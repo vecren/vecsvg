@@ -127,7 +127,11 @@ TEST(SvgReader, ViewportMappingPreservesTransformOrder) {
     ASSERT_TRUE(size.is_some());
     EXPECT_EQ(size->width, 80.);
     EXPECT_EQ(size->height, 40.);
-    const auto viewport = result->viewport().mapping({8, 6, 100, 80});
+    const auto placement = result->viewport().placement({8, 6, 100, 80});
+    EXPECT_TRUE(placement.drawable);
+    EXPECT_EQ(placement.user_size.width, 40.);
+    EXPECT_EQ(placement.user_size.height, 20.);
+    const auto viewport = placement.mapping;
     EXPECT_EQ(viewport.a, 5.);
     EXPECT_EQ(viewport.d, 5.);
     EXPECT_EQ(viewport.e, -39.);
@@ -139,6 +143,24 @@ TEST(SvgReader, ViewportMappingPreservesTransformOrder) {
     EXPECT_EQ(shape.d, 2.);
     EXPECT_EQ(shape.e, 2.);
     EXPECT_EQ(shape.f, 3.);
+}
+
+TEST(SvgReader, ViewportPlacementHandlesEmptyAndUnscaledTargets) {
+    const Rect target{8, 6, 100, 80};
+    Viewport viewport;
+    const auto placement = viewport.placement(target);
+    EXPECT_TRUE(placement.drawable);
+    EXPECT_EQ(placement.mapping.e, 8.);
+    EXPECT_EQ(placement.mapping.f, 6.);
+    EXPECT_EQ(placement.user_size.width, 100.);
+    EXPECT_EQ(placement.user_size.height, 80.);
+    viewport.view_box = Some(Rect{0, 0, 40, 20});
+    EXPECT_FALSE(viewport.placement({8, 6, 0, 80}).drawable);
+    viewport.width = Some(0.);
+    EXPECT_FALSE(viewport.placement(target).drawable);
+    viewport.width = Some(100.);
+    viewport.view_box = Some(Rect{0, 0, 40, 0});
+    EXPECT_FALSE(viewport.placement(target).drawable);
 }
 
 TEST(SvgReader, NamespaceAndNonRenderedNodes) {

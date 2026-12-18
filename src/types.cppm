@@ -184,6 +184,12 @@ struct Gradient {
 enum class Align { Min, Mid, Max };
 enum class Aspect { None, Meet, Slice };
 
+struct ViewportPlacement {
+    Transform mapping;
+    Size user_size;
+    bool drawable{};
+};
+
 struct Viewport {
     Option<double> width, height;
     Option<Rect> view_box;
@@ -195,6 +201,7 @@ struct Viewport {
     auto intrinsic_size() const -> Option<Size>;
     auto user_size(Size target) const -> Size;
     auto mapping(Rect target) const -> Transform;
+    auto placement(Rect target) const -> ViewportPlacement;
 };
 
 enum class ErrorCode { Xml, InvalidValue, Unsupported, Limit };

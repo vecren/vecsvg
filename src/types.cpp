@@ -26,6 +26,13 @@ auto Viewport::user_size(Size target) const -> Size {
     return view_box ? Size{view_box->width, view_box->height} : target;
 }
 
+auto Viewport::placement(Rect target) const -> ViewportPlacement {
+    const auto size = user_size({target.width, target.height});
+    const bool drawable = target.width > 0 && target.height > 0 && size.width > 0 && size.height > 0 &&
+                          (!width || *width > 0) && (!height || *height > 0);
+    return {mapping(target), size, drawable};
+}
+
 auto GradientLength::resolve_diagonal(Size viewport) const -> double {
     constexpr double normalized = .7071067811865475244;
     return percentage ? value * f64(viewport.width * normalized).hypot(f64(viewport.height * normalized)).to_primitive()
