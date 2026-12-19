@@ -890,7 +890,8 @@ struct ShapeGeometry {
         };
         const auto left = resolve(x, view.width), top = resolve(y, view.height);
         const auto w = resolve(width, view.width), h = resolve(height, view.height);
-        const auto a = element == Element::Circle ? width.resolve_diagonal(view) : resolve(rx ? *rx : GradientLength{}, view.width);
+        const auto a = element == Element::Circle ? width.resolve_diagonal(view)
+                                                  : resolve(rx ? *rx : GradientLength{}, view.width);
         const auto b = element == Element::Circle ? a : resolve(ry ? *ry : GradientLength{}, view.height);
         const auto horizontal = rx ? a : b, vertical = ry ? b : a;
         if (!__builtin_isfinite(__builtin_fabs(left) + __builtin_fabs(w) + horizontal) ||
@@ -1340,7 +1341,8 @@ struct Reader {
             node.path_length = rstd_try(attributes.length("pathLength"_str));
             if (node.path_length && *node.path_length < 0)
                 return Err(Problem{ErrorCode::InvalidValue, "pathLength"_str});
-            node.path = rstd_try(shape_path(*element, attributes, nodes.len(), parent.root_coordinates, viewport, pending));
+            node.path =
+                rstd_try(shape_path(*element, attributes, nodes.len(), parent.root_coordinates, viewport, pending));
             if (node.path.len() > max_commands - commands)
                 return Err(Problem{ErrorCode::Limit, "source path commands"_str});
             commands += node.path.len();
@@ -1517,10 +1519,10 @@ auto ImageSource::parse(slice<u8> bytes, bool icon, ReadOptions options) -> Resu
     auto gradients = rstd_try(reader.gradients.finish());
     auto resources = rstd::sync::Arc<Document::Resources>::make(
         Document::Resources{rstd::move(gradients), rstd::move(reader.dashes)});
-    return Ok(ImageSource(Box<State>::make(State{
-        reader.viewport, rstd::move(reader.nodes), rstd::move(reader.ids), rstd::move(reader.pending),
-        rstd::move(paints), rstd::move(reader.marker_refs), rstd::move(reader.filters), rstd::move(resources),
-        reader.commands})));
+    return Ok(ImageSource(
+        Box<State>::make(State{reader.viewport, rstd::move(reader.nodes), rstd::move(reader.ids),
+                               rstd::move(reader.pending), rstd::move(paints), rstd::move(reader.marker_refs),
+                               rstd::move(reader.filters), rstd::move(resources), reader.commands})));
 }
 
 auto ImageSource::read(slice<u8> bytes, ReadOptions options) -> Result<ImageSource, Error> {
@@ -1536,8 +1538,8 @@ auto ImageSource::resolve(Option<Size> target) -> Result<Document, Error> {
     if (needs_viewport()) {
         if (!target)
             target = view.intrinsic_size();
-        if (!target || !__builtin_isfinite(target->width) || !__builtin_isfinite(target->height) ||
-            target->width < 0 || target->height < 0)
+        if (!target || !__builtin_isfinite(target->width) || !__builtin_isfinite(target->height) || target->width < 0 ||
+            target->height < 0)
             return Err(Error{ErrorCode::Unsupported, {}, {}, String::make("shape viewport"_str)});
         view.width = Some(double(target->width));
         view.height = Some(double(target->height));
@@ -1558,11 +1560,11 @@ auto ImageSource::resolve(Option<Size> target) -> Result<Document, Error> {
     for (const auto &filter : state.filters)
         filters.push({Vec<FilterPrimitive>::from(filter.steps.as_slice())});
     auto content = rstd_try(normalize_content(state.nodes.as_slice(), state.ids, view, state.paints.as_slice(),
-                                             state.markers.as_slice(), rstd::move(filters)));
+                                              state.markers.as_slice(), rstd::move(filters)));
     return Ok(Document(rstd::sync::Arc<Document::Data>::make(
-        Document::Data{state.viewport, rstd::move(content.shapes), state.resources.clone(),
-                       rstd::move(content.clips), rstd::move(content.draws), rstd::move(content.layers),
-                       rstd::move(content.filters), rstd::move(content.patterns)})));
+        Document::Data{state.viewport, rstd::move(content.shapes), state.resources.clone(), rstd::move(content.clips),
+                       rstd::move(content.draws), rstd::move(content.layers), rstd::move(content.filters),
+                       rstd::move(content.patterns)})));
 }
 
 auto read(slice<u8> bytes, ReadOptions options) -> Result<Document, Error> {

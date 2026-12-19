@@ -241,6 +241,7 @@ class Document {
 
     rstd::sync::Arc<Data> data_;
     explicit Document(rstd::sync::Arc<Data> data) : data_(rstd::move(data)) {}
+
   public:
     Document(const Document &other) : data_(other.data_.clone()) {}
     auto operator=(const Document &other) -> Document & {

@@ -1,3 +1,12 @@
+<release version="0.1.2" date="2026-12-19">
+  <description>
+    <ul>
+      <li>Parse an SVG with ImageSource::read and resolve viewport-relative shapes when the target size is known.</li>
+      <li>Use Viewport::placement to obtain the transform, user-space size and drawable status for a target rectangle.</li>
+      <li>Use ReadOptions to keep the first duplicate ID, bypass unsupported feMorphology operations or ignore an SVG doctype. Internal subsets and external entities remain disabled.</li>
+    </ul>
+  </description>
+</release>
 <release version="0.1.1" date="2026-12-16">
   <description>
     <ul>
